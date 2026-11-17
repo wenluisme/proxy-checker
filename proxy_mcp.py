@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import proxy_web  # 复用 run_test / lookup_ip
 import unlock_check  # 解锁测试
+import ip_quality  # IP 质量 / 测速
 
 
 def _sites():
@@ -115,7 +116,115 @@ TOOLS = [
             "required": ["proxy"],
         },
     },
+    {
+        "name": "check_ip_quality",
+        "description": (
+            "查 IP 纯净度 / 欺诈值(客户最常用的几家,全部免费源):"
+            "Scamalytics 欺诈分与风险等级、公开黑名单(Spamhaus / Firehol / IP2Proxy / IPsum / X4Bnet)、"
+            "是否被识别为 VPN / 代理 / 机房;多库地区对比(ipinfo、ip-api、MaxMind、IP2Location、DB-IP,"
+            "标出国家不一致的库)。可选 IPQS 欺诈分(需要环境变量 PROXY_TEST_IPQS_KEY)。"
+            "传 IP;也可以传代理,会先测出出口 IP 再查。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ips": {"type": "array", "items": {"type": "string"}, "maxItems": 5,
+                        "description": "要查的 IP 或代理(代理格式同 test_proxy),最多 5 个"},
+                "ipqs": {"type": "boolean", "description": "是否同时查 IPQS(消耗免费额度),默认 false"},
+            },
+            "required": ["ips"],
+        },
+    },
+    {
+        "name": "test_speed",
+        "description": (
+            "测代理速度和延迟:经代理连 speed.cloudflare.com,测 5 次请求往返延迟(中位数 / 最低 / 最高 / 波动)"
+            "和下载带宽(Mbps),约 25 秒。结果受测试所在网络影响,用于横向比较代理快慢。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proxy": {"type": "string", "description": "要测的代理,一条;静态 IP 只需传 IP"},
+                "mode": {"type": "string", "enum": ["auto", "http", "socks5"], "description": "协议,默认 auto"},
+            },
+            "required": ["proxy"],
+        },
+    },
 ]
+
+LV_NAME = {"low": "低风险", "medium": "中风险", "high": "高风险", "very_high": "极高风险"}
+
+
+def _quality_cfg():
+    return ip_quality.env_cfg()
+
+
+def fmt_quality(ip, want_ipqs):
+    import re as _re
+    shown = ip
+    if not _re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", ip):  # 传的是代理:先测出口
+        r = proxy_web.run_test({"proxy": ip, "timeout": 10})
+        ex = (r.get("exit") or {}).get("ip")
+        if not ex:
+            return f"代理 {mask_line(ip)}:没连通,拿不到出口 IP({r.get('verdict_text', '')})"
+        shown, ip = f"代理 {mask_line(ip)} 的出口 IP {ex}", ex
+    geo = proxy_web.lookup_ip({"ip": ip})
+    try:
+        q = ip_quality.quality({"ip": ip, "geo": geo})
+    except ValueError as e:
+        return f"{shown}:{e}"
+    out = [shown]
+    sc = q.get("scam") or {}
+    if sc.get("error"):
+        out.append(f"Scamalytics:查询失败({sc['error']})")
+    else:
+        out.append(f"Scamalytics 欺诈分 {sc['score']}/100({LV_NAME.get(sc['level'], '')})")
+        out.append("公开黑名单:" + ("⚠ " + "、".join(sc["blacklists"]) if sc["blacklists"] else "都没有收录"))
+        flags = list(sc.get("proxy_flags") or [])
+        if sc.get("datacenter") == "Yes":
+            flags.append("机房")
+        if sc.get("residential_proxy"):
+            flags.append("出现在代理网络里" + (f"(最近 {sc['rp_last_seen']})" if sc.get("rp_last_seen") else ""))
+        out.append("代理识别:" + ("、".join(flags) if flags else "未被识别为代理"))
+    gc = q.get("geo_compare") or {}
+    if gc.get("rows"):
+        head = "国家一致" if gc.get("consistent") else "⚠ 国家不一致"
+        if gc.get("consistent") and not gc.get("city_consistent"):
+            head += ",城市有差异"
+        out.append(f"多库地区对比({head}):")
+        for r in gc["rows"]:
+            out.append(f"  {'✗' if r.get('mismatch') else '·'} {r['source']}:{r.get('loc') or r.get('cc')}"
+                       + (f"({r['note']})" if r.get("note") else ""))
+    if not q.get("mm_installed"):
+        out.append("  (MaxMind 离线库未安装:设置 PROXY_TEST_MAXMIND_ACCOUNT / PROXY_TEST_MAXMIND_KEY 后自动下载)")
+    cfg = _quality_cfg()
+    for which, want in (("ipqs", want_ipqs),):
+        if not want:
+            continue
+        x = ip_quality.extra({"ip": ip, "which": which}, cfg)
+        if x.get("error"):
+            out.append(f"IPQS:查询失败({x['error']})")
+        else:
+            out.append(f"IPQS 欺诈分 {x['score']}/100({LV_NAME.get(x['level'], '')})"
+                       + (",标记:" + "、".join(x["flags"]) if x["flags"] else ",未标记代理/VPN")
+                       + (f",连接类型 {x['connection']}" if x.get("connection") else ""))
+    return "\n".join(out)
+
+
+def fmt_speed(r, proxy):
+    if r.get("error"):
+        return f"代理 {mask_line(proxy)}:{r['error']}"
+    grade = {"good": "快", "ok": "一般", "slow": "慢", "fail": "测不了"}.get(r.get("grade"), "")
+    out = [f"代理 {mask_line(proxy)}({r['mode'].upper()}):{grade}"]
+    if r.get("rtt_med") is not None:
+        out.append(f"延迟 {r['rtt_med']:.0f} ms(最低 {r['rtt_min']:.0f} / 最高 {r['rtt_max']:.0f},波动 ±{r['jitter']:.0f}),"
+                   f"5 次里失败 {r['fails']} 次")
+    if r.get("mbps") is not None:
+        out.append(f"下载 {r['mbps']:.1f} Mbps(收到 {r['dl_bytes'] / 1e6:.1f} MB,用时 {r['dl_secs']:.1f} 秒)")
+    elif r.get("dl_error"):
+        out.append("下载测速失败:" + r["dl_error"])
+    out.append("说明:经代理连 speed.cloudflare.com 测得,受测试所在网络影响,用于横向比较。")
+    return "\n".join(out)
 
 STEP_NAME = {"dns": "解析", "tcp": "连接", "http": "HTTP",
              "https": "HTTPS", "socks5": "SOCKS5", "web": "网站"}
@@ -265,6 +374,30 @@ def call_tool(name, args):
 
     if name == "test_unlock":
         return _call_unlock(args)
+
+    if name == "check_ip_quality":
+        if not isinstance(args.get("ips"), list):
+            return "参数 ips 必须是数组", True
+        ips = [str(i).strip() for i in args["ips"] if str(i).strip()][:5]
+        if not ips:
+            return "ips 里没有可查的 IP", True
+        wi = bool(args.get("ipqs"))
+
+        def one(ip):
+            return fmt_quality(ip, wi)
+
+        def timed_out(ip):
+            return f"{ip}:查询超时,已中断"
+        return "\n\n".join(_run_budget(ips, one, timed_out, max_workers=len(ips))), False
+
+    if name == "test_speed":
+        proxy = str(args.get("proxy") or "").strip()
+        if not proxy:
+            return "缺少参数 proxy", True
+        try:
+            return fmt_speed(ip_quality.speed({"proxy": proxy, "mode": args.get("mode")}), proxy), False
+        except ValueError as e:
+            return f"格式不对:{e}", True
 
     return f"未知工具:{name}", True
 

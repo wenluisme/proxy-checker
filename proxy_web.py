@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proxy_test as core
 import team
 import unlock_check
+import ip_quality
 
 unlock_check.EXTRA_SITES = team.custom_sites
 
@@ -463,7 +464,7 @@ def _ip_api_query(ip, timeout):
     """直连 ip-api(中文),返回原始 dict。带限速。"""
     _ipapi_throttle()
     url = ("http://ip-api.com/json/" + urllib.parse.quote(ip)
-           + "?lang=zh-CN&fields=status,message,country,regionName,city,timezone,isp,query")
+           + "?lang=zh-CN&fields=status,message,country,countryCode,regionName,city,timezone,isp,query,proxy,hosting,mobile")
     req = urllib.request.Request(url, headers={
         "User-Agent": "proxy-tester/3.0", "Accept": "application/json"})
     try:
@@ -478,6 +479,22 @@ def _ip_api_query(ip, timeout):
     return d
 
 
+def _risk_from(z):
+    """ip-api 的代理/机房/移动标记。proxy=被标为代理、VPN 或 Tor 出口。"""
+    if not isinstance(z, dict) or z.get("status") != "success":
+        return None
+    return {"proxy": bool(z.get("proxy")), "hosting": bool(z.get("hosting")),
+            "mobile": bool(z.get("mobile")), "source": "ip-api.com"}
+
+
+def _ipapi_geo(z):
+    """ip-api 的位置(给多库地区对比用)。"""
+    if not isinstance(z, dict) or z.get("status") != "success":
+        return None
+    return {"cc": z.get("countryCode") or "", "country": z.get("country") or "",
+            "region": z.get("regionName") or "", "city": z.get("city") or ""}
+
+
 def _ip_api_fallback(ip, timeout):
     """ipinfo 全部失败时的免费备用源。"""
     d = _ip_api_query(ip, timeout)
@@ -490,7 +507,8 @@ def _ip_api_fallback(ip, timeout):
         raise ValueError(d.get("message") or "查询失败")
     return {"ip": d.get("query") or ip, "city": d.get("city"),
             "region": d.get("regionName"), "country": d.get("country"),
-            "org": d.get("isp"), "timezone": d.get("timezone"), "_source": "ip-api"}
+            "org": d.get("isp"), "timezone": d.get("timezone"), "_source": "ip-api",
+            "risk": _risk_from(d), "ipapi_geo": _ipapi_geo(d)}
 
 
 def _enrich_cn(data, timeout):
@@ -508,6 +526,13 @@ def _enrich_cn(data, timeout):
         code = data.get("country_code") or ""
         data["loc_cn"] = COUNTRY_CN.get(code, code)
         data["loc_en"] = ", ".join(str(x) for x in (data.get("country"), code) if x)
+        if data.get("ip"):
+            try:
+                z = _ip_api_query(data["ip"], min(timeout, 5))
+                data["risk"] = _risk_from(z)
+                data["ipapi_geo"] = _ipapi_geo(z)
+            except Exception:
+                pass
         return data
     # 标准接口:country 是两位代码
     code = data.get("country") or ""
@@ -518,6 +543,8 @@ def _enrich_cn(data, timeout):
     if ip:
         try:
             z = _ip_api_query(ip, min(timeout, 5))
+            data["risk"] = _risk_from(z)
+            data["ipapi_geo"] = _ipapi_geo(z)
             if z.get("status") == "success":
                 # 国家用内置简体对照表(ip-api 偶尔返回繁体),省市用 ip-api 的中文
                 parts = [data["loc_cn"] or z.get("country"),
@@ -735,7 +762,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/me":
-                self._json({"user": user, "team": TEAM["on"]})
+                self._json({"user": user, "team": TEAM["on"], "ipqs": bool(ip_quality.env_cfg()["ipqs_key"])})
             elif path == "/api/unlock/sites":
                 self._json({"sites": unlock_check.site_list(),
                             "kinds": [{"label": v[0], "reason": v[1], "advice": v[2]}
@@ -811,6 +838,18 @@ class Handler(BaseHTTPRequestHandler):
             return run_test(p)
         if path == "/api/ipinfo":
             return lookup_ip(p)
+        if path == "/api/quality":
+            r = ip_quality.quality(p, geo_fn=lambda ip: lookup_ip({"ip": ip}))
+            gc = r.get("geo_compare") or {}
+            gc["country_cn"] = COUNTRY_CN.get(gc.get("country") or "", gc.get("country") or "")
+            for x in gc.get("rows") or []:  # 卡片里显示:城市(没有城市就显示中文国家名)
+                x["cn"] = COUNTRY_CN.get(x.get("cc") or "", x.get("cc") or "")
+                x["place"] = re.sub(r"\s*\(.*?\)", "", x.get("city") or "") or x["cn"]
+            return r
+        if path == "/api/quality/extra":
+            return ip_quality.extra(p, ip_quality.env_cfg())
+        if path == "/api/speed":
+            return ip_quality.speed(p)
         if path == "/api/unlock/prepare":
             return unlock_check.prepare(p)
         if path == "/api/unlock/site":
@@ -928,6 +967,7 @@ def main():
                     help="团队版:需要登录,监听所有网卡(建议放在 HTTPS 反向代理后面)")
     ap.add_argument("--host", default=None, help="监听地址(团队版默认 0.0.0.0)")
     args = ap.parse_args()
+    ip_quality.maxmind_auto_update(ip_quality.env_cfg)
     if args.server:
         TEAM["on"] = True
         if team.user_count() == 0:
@@ -1072,6 +1112,68 @@ tr.pending td{color:var(--ink3)}
 tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
 .dl{margin:0;padding:0;list-style:none;font-size:13px}
 .dl li{display:flex;gap:16px;padding:4px 0;align-items:baseline}
+/* ── 结果卡片(方案 B) ── */
+.panel.plain{background:none;border:0;overflow:visible}
+.panel.plain>.ph{padding:2px 2px 14px;border:0}
+.pcards{display:flex;flex-direction:column;gap:14px}
+.pempty{background:var(--card);border:1px dashed var(--line);border-radius:14px;padding:40px;text-align:center;color:var(--ink3)}
+.pcard{background:var(--card);border:1px solid var(--line);border-radius:14px;box-shadow:0 1px 2px rgba(30,20,70,.03);overflow:hidden}
+.pch{display:flex;align-items:center;gap:16px;padding:15px 22px}
+.pid{font-family:var(--mono);font-size:14px;font-weight:600;min-width:140px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pch .proto span{height:22px;font-size:11px;padding:0 7px;border-radius:6px}
+.pfacts{display:flex;gap:18px;flex:1;flex-wrap:nowrap;color:var(--ink2);font-size:13px;align-items:center;min-width:0;overflow:hidden}
+.pfacts>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+.pfacts>span{flex-shrink:0}.pfacts>span.org{flex-shrink:1;max-width:360px}
+.pfacts .k{color:var(--ink3);margin-right:6px}
+.pfacts .mono{font-size:12.5px}
+.pact{margin-left:auto}
+.pmsg{border-top:1px solid var(--line);padding:14px 22px;color:var(--ink2);font-size:13px}
+.pdetail{border-top:1px solid var(--line);padding:12px 22px;background:var(--bg)}
+.ctag{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 8px;border-radius:6px;font-size:12px;font-weight:500;white-space:nowrap;line-height:1}
+.ctag.ok{background:var(--okbg);color:var(--ok)}.ctag.warn{background:var(--warnbg);color:var(--warn)}
+.ctag.bad{background:var(--badbg);color:var(--bad)}.ctag.grey,.ctag.fail{background:#F3F2F7;color:var(--ink2)}
+.ctag.pend{background:var(--pl);color:var(--p2)}
+.ctag.st{height:24px;padding:0 10px;border-radius:999px;font-weight:600}
+.ctag.st::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.ctags{display:inline-flex;flex-wrap:wrap;gap:4px;justify-content:flex-end}
+.ctiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));border-top:1px solid var(--line)}
+.ctile{padding:16px 22px 18px;border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
+.ctile:last-child{border-right:0}
+.ctile.hot{background:linear-gradient(180deg,#FFF6F6,#FFFBFB)}
+.cth{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:22px;margin-bottom:10px}
+.cth b{font-size:12.5px;font-weight:600;color:var(--ink2)}
+.cth .cmeta{font-size:12px;color:var(--ink3)}
+.cth .link{font-size:12px}
+.chero{display:flex;align-items:baseline;gap:6px;min-height:38px;flex-wrap:wrap}
+.chero .v{font-size:30px;font-weight:700;letter-spacing:-.5px;line-height:1.15;font-variant-numeric:tabular-nums}
+.chero .v.small{font-size:20px;letter-spacing:0}
+.chero .u{font-size:13px;color:var(--ink3)}
+.chero .ctag{align-self:center}
+.ctile.cempty .chero .v{color:#C9C5D6}
+.cmeter{position:relative;height:4px;border-radius:4px;background:#EEECF4;margin:10px 0 5px}
+.cmeter b{position:absolute;left:0;top:0;bottom:0;border-radius:4px}
+.cmeter i{position:absolute;top:-2px;width:1px;height:8px;background:#D3CFE0}
+.cscale{display:flex;justify-content:space-between;font-size:10.5px;color:var(--ink3);opacity:.7}
+.crows{display:flex;flex-direction:column;gap:6px;margin-top:12px;padding-top:11px;border-top:1px dashed var(--line)}
+.cr{display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:22px;font-size:13px}
+.cr .n{color:var(--ink3);white-space:nowrap}
+.cr>span:last-child{text-align:right;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cr .ctags{white-space:normal}
+.cr .x,.cr.x .n,.cr.x .loc{color:var(--bad)}
+.crows.geo .n{color:var(--ink2)}
+.crows.geo .cr.x .loc::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--bad);margin-left:6px;vertical-align:middle}
+.crows.grid2{display:grid;grid-template-columns:1fr 1fr;gap:4px 14px}
+.crows.grid2 .cr{font-size:12.5px;min-height:20px}
+.stars{font-size:11px;letter-spacing:1.2px;color:#E9A23B}.stars em{font-style:normal;color:#DEDBE7}
+.cline{margin-top:8px}.cline .ctags{justify-content:flex-start}
+.cbtn{display:inline-flex;align-items:center;height:30px;padding:0 14px;border-radius:8px;background:var(--pl);color:var(--p2);font-weight:600;font-size:13px;font-family:inherit;border:0;cursor:pointer;align-self:flex-start;margin-top:8px}
+.cbtn:hover{background:var(--pl2)}
+.cnote{font-size:12px;color:var(--ink3);margin-top:8px;overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.chint{font-size:12px;color:var(--ink3);opacity:.8;margin-top:12px;padding-top:11px;border-top:1px dashed var(--line)}
+.cfoot{font-size:12px;margin-top:10px;align-self:flex-start}
+.cskel{height:10px;border-radius:6px;background:linear-gradient(90deg,#F1EFF7,#E8E5F2,#F1EFF7);margin:8px 0}
+@media (max-width:900px){.pch{flex-wrap:wrap}.pfacts{flex-basis:100%;flex-wrap:wrap}}
+@media (max-width:640px){.ctiles{grid-template-columns:1fr}.ctile{border-right:0;border-bottom:1px solid var(--line)}.pact{margin-left:0}}
 .dl .k{color:var(--ink3);min-width:120px;font-family:var(--mono);overflow-wrap:anywhere}
 .ok-t{color:var(--ok)} .fail-t{color:var(--bad)}
 
@@ -1207,13 +1309,9 @@ tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
 
   <!-- ═══ 代理检测:连通性 + 归属地 ═══ -->
   <section id="v-conn">
-    <div class="panel">
+    <div class="panel plain">
       <div class="ph"><h2>检测结果</h2><span class="meta"><span id="conn-sum">填好代理后点「开始检测」</span><button class="link" id="btn-copy" type="button" hidden>复制结果</button></span></div>
-      <table class="ct">
-        <colgroup><col style="width:14%"><col style="width:96px"><col style="width:262px"><col><col style="width:17%"><col style="width:124px"><col style="width:76px"><col style="width:68px"></colgroup>
-        <thead><tr><th>代理</th><th>状态</th><th>协议</th><th>出口 IP / 归属地</th><th>运营商 / 时区</th><th>账密来源</th><th>耗时</th><th></th></tr></thead>
-        <tbody id="conn-body"><tr><td colspan="8" class="empty">还没有结果</td></tr></tbody>
-      </table>
+      <div id="conn-body" class="pcards"><div class="pempty">还没有结果</div></div>
     </div>
     <div class="panel" id="myip-panel" hidden>
       <div class="ph"><h2>本机出口 IP</h2><span class="meta">这台电脑(或测试台服务器)当前的出口</span></div>
@@ -1374,6 +1472,228 @@ function protoCell(data) {
   return box;
 }
 
+/* IP 风险:公开数据库(ip-api.com)是否把出口 IP 标成代理 / 机房 / 移动网络 */
+var RISK_TIP = "公开 IP 数据库(ip-api.com)把这个 IP 标成了代理 / VPN。网站能打开不代表账号能登录:X、Facebook、Instagram、LinkedIn、TikTok 等登录时会按 IP 打风险分,被标记的 IP 容易登录失败或触发风控。各家数据库结果不一样,仅供参考。";
+function riskTags(risk) {
+  if (!risk) return [];
+  var out = [];
+  if (risk.proxy) { var t = el("span", "tag t-warn", "⚠ 被标为代理"); t.title = RISK_TIP; out.push(t); }
+  if (risk.hosting) { var h = el("span", "tag t-g", "机房 IP"); h.title = "公开 IP 数据库把这个 IP 标成机房 / 云服务器 IP,风控更严的网站可能拒绝"; out.push(h); }
+  if (risk.mobile) out.push(el("span", "tag t-g", "移动网络"));
+  if (!out.length) { var o = el("span", "tag t-ok", "未被标记"); o.title = "公开 IP 数据库(ip-api.com)没有把这个 IP 标成代理或机房 IP"; out.push(o); }
+  return out;
+}
+function riskText(risk) {
+  if (!risk) return "";
+  var a = [];
+  if (risk.proxy) a.push("被标为代理");
+  if (risk.hosting) a.push("机房 IP");
+  if (risk.mobile) a.push("移动网络");
+  return a.length ? a.join("、") : "未被标记";
+}
+
+/* ── IP 质量(欺诈分 / 黑名单 / 多库地区对比 / IPQS / 测速) ── */
+var LV_CLS = { low: "t-ok", medium: "t-warn", high: "t-bad", very_high: "t-bad" };
+var LV_TXT = { low: "低风险", medium: "中风险", high: "高风险", very_high: "极高风险" };
+function scoreTag(prefix, score, level, tip) {
+  var t = el("span", "tag " + (LV_CLS[level] || "t-g"), prefix + " " + score + " · " + (LV_TXT[level] || ""));
+  if (tip) t.title = tip;
+  return t;
+}
+function qText(q) {
+  if (!q) return ["", ""];
+  var sc = q.scam || {}, gc = q.geo_compare || {};
+  return [sc.score !== undefined ? sc.score + "(" + (LV_TXT[sc.level] || "") + ")" : "",
+          gc.n > 1 ? (gc.consistent ? "一致" : "不一致:" + gc.rows.map(function (r) { return r.source + " " + r.cc; }).join(" / ")) : ""];
+}
+function qBtn(text, onClick) { var b = el("button", "link", text); b.type = "button"; b.addEventListener("click", onClick); return b; }
+/* 测速会占代理带宽:排队执行,换一批代理时旧的排队作废 */
+var XQ = { speed: { limit: 2, run: 0, list: [] }, ipqs: { limit: 2, run: 0, list: [] } };
+var RUN_GEN = 0;
+function runExtra(row, which) {
+  var ip = qIp(row); if (!ip) return;
+  row.x = row.x || {};
+  if (row.x[which] === "pending" || row.x[which] === "queued") return;
+  row.x[which] = "queued"; renderConn();
+  XQ[which].list.push({ row: row, gen: RUN_GEN }); xqNext(which);
+}
+function xqNext(which) {
+  var q = XQ[which];
+  while (q.run < q.limit && q.list.length) {
+    var it = q.list.shift();
+    if (it.gen !== RUN_GEN && CONN.indexOf(it.row) < 0) continue;  /* 已经换了一批代理 */
+    (function (row) {
+      q.run++; row.x[which] = "pending"; renderConn();
+      var req = which === "speed" ? api("/api/speed", { proxy: row.input })
+                                  : api("/api/quality/extra", { ip: qIp(row), which: which });
+      req.catch(function (e) { return { error: (e && e.message) || String(e) }; })
+         .then(function (r) { row.x[which] = r; q.run--; renderConn(); saveHistory(); xqNext(which); });
+    })(it.row);
+  }
+}
+function runQuality(row) {
+  var ip = qIp(row); if (!ip) return Promise.resolve();
+  row.q = "pending"; renderConn();
+  return api("/api/quality", { ip: ip })  /* 服务器同时查归属地、欺诈分、各家地区库 */
+    .catch(function (e) { return { error: (e && e.message) || String(e) }; })
+    .then(function (q) {
+      if (q && q.geo && !q.geo.error) row.geo = q.geo;
+      if (q) delete q.geo;
+      row.q = q; renderConn();
+    });
+}
+function qIp(row) { var d = row.data || {}; return (d.exit && d.exit.ip) || ""; }
+
+/* ── 结果卡片:卡片头 = 连通性;下面 3 块 = 欺诈分 / 地区 / 速度 ── */
+var LV_TAG = { low: ["ok", "低风险"], medium: ["warn", "中风险"], high: ["bad", "高风险"], very_high: ["bad", "极高风险"] };
+var LV_COLOR = { low: "var(--ok)", medium: "var(--warn)", high: "var(--bad)", very_high: "var(--bad)" };
+function ctag(cls, text, tip) { var t = el("span", "ctag " + cls, text); if (tip) t.title = tip; return t; }
+function tile(title, meta, hot) {
+  var t = el("div", "ctile" + (hot ? " hot" : "")), h = el("div", "cth");
+  h.appendChild(el("b", null, title));
+  if (meta) { if (typeof meta === "string") h.appendChild(el("span", "cmeta", meta)); else h.appendChild(meta); }
+  t.appendChild(h); return t;
+}
+function hero(v, unit, color, tagNode) {
+  var h = el("div", "chero"), s = el("span", "v", String(v));
+  if (color) s.style.color = color;
+  h.appendChild(s); if (unit) h.appendChild(el("span", "u", unit)); if (tagNode) h.appendChild(tagNode);
+  return h;
+}
+function crow(parent, name, val, cls) {
+  var r = el("div", "cr"); r.appendChild(el("span", "n", name));
+  if (val && val.nodeType) r.appendChild(val); else r.appendChild(el("span", cls || null, val));
+  parent.appendChild(r); return r;
+}
+function tagsBox(list) { var b = el("span", "ctags"); list.forEach(function (t) { b.appendChild(t); }); return b; }
+function skel(t, n) { for (var i = 0; i < n; i++) { var s = el("div", "cskel"); s.style.width = [55, 90, 70, 80][i % 4] + "%"; t.appendChild(s); } }
+function actBtn(text, fn) { var b = el("button", "cbtn", text); b.type = "button"; b.addEventListener("click", fn); return b; }
+function linkBtn(text, fn) { var b = el("button", "link", text); b.type = "button"; b.addEventListener("click", fn); return b; }
+
+function fraudTile(row) {
+  var q = row.q, sc = (q && q.scam) || {}, x = row.x || {};
+  if (sc.error) { var te = tile("欺诈分", "Scamalytics", false); te.appendChild(hero("—", "/ 100")); te.appendChild(el("div", "cnote fail-t", sc.error)); return te; }
+  var bl = sc.blacklists || [], hot = sc.level !== "low" || bl.length > 0;
+  var t = tile("欺诈分", "Scamalytics", hot), lv = LV_TAG[sc.level] || ["grey", ""];
+  t.appendChild(hero(sc.score, "/ 100", LV_COLOR[sc.level], ctag(lv[0], lv[1])));
+  var m = el("div", "cmeter"), b = el("b"); b.style.width = Math.max(2, sc.score) + "%"; b.style.background = LV_COLOR[sc.level] || "var(--ink3)";
+  m.appendChild(b); [25, 50, 75].forEach(function (p) { var i = el("i"); i.style.left = p + "%"; m.appendChild(i); }); t.appendChild(m);
+  var sca = el("div", "cscale"); ["0", "25", "50", "75", "100"].forEach(function (s) { sca.appendChild(el("span", null, s)); }); t.appendChild(sca);
+  var rows = el("div", "crows"); t.appendChild(rows);
+  var blv = bl.length ? tagsBox(bl.map(function (n) { return ctag("bad", n); })) : el("span", null, "0 / 5");
+  crow(rows, "黑名单", blv).title = "Firehol、IP2Proxy、IPsum、Spamhaus、X4Bnet";
+  var flags = (sc.proxy_flags || []).map(function (f) { return ctag(/公共|Tor/.test(f) ? "bad" : "warn", f); });
+  if (sc.datacenter === "Yes") flags.push(ctag("warn", "机房"));
+  if (sc.residential_proxy) flags.push(ctag("warn", "代理网络", "Scamalytics 见过这个 IP 在代理网络里被使用" + (sc.rp_last_seen ? ",最近 " + sc.rp_last_seen : "")));
+  crow(rows, "代理识别", flags.length ? tagsBox(flags) : ctag("ok", "未识别"));
+  var g = row.geo || {};
+  if (g.risk) {
+    var rf = [];
+    if (g.risk.proxy) rf.push(ctag("warn", "代理", RISK_TIP));
+    if (g.risk.hosting) rf.push(ctag("grey", "机房"));
+    if (g.risk.mobile) rf.push(ctag("grey", "移动网络"));
+    crow(rows, "ip-api", rf.length ? tagsBox(rf) : ctag("ok", "未标记"));
+  }
+  if (ME.ipqs || x.ipqs) {
+    var xi = x.ipqs, v;
+    if (!xi) v = linkBtn("查 IPQS", function () { runExtra(row, "ipqs"); });
+    else if (xi === "pending" || xi === "queued") v = el("span", "busy-dot sub", "查询中");
+    else if (xi.error) { v = el("span", "fail-t", xi.error); v.title = xi.error; }
+    else { var l2 = LV_TAG[xi.level] || ["grey", ""]; v = tagsBox([ctag(l2[0], xi.score + " · " + l2[1])].concat((xi.flags || []).map(function (f) { return ctag("warn", f); }))); }
+    crow(rows, "IPQS", v);
+  }
+  if (sc.url) { var a = el("a", "link cfoot", "打开 Scamalytics"); a.href = sc.url; a.target = "_blank"; a.rel = "noopener"; t.appendChild(a); }
+  return t;
+}
+
+function geoTile(row) {
+  var gc = (row.q && row.q.geo_compare) || {}, rs = gc.rows || [];
+  var bad = rs.filter(function (r) { return r.mismatch; }).length;
+  var meta = gc.n > 1 ? ctag(bad ? "bad" : "ok", bad ? bad + " 库不一致" : "一致") : "";
+  var t = tile("地区 · " + rs.length + " 库", meta, bad > 0);
+  var same = rs.filter(function (r) { return !r.mismatch && r.cc; }).length;
+  var h = el("div", "chero"), v = el("span", "v small", flag(gc.country) + (gc.country_cn || gc.country || "—"));
+  h.appendChild(v); if (gc.n) h.appendChild(el("span", "u", same + " / " + gc.n)); t.appendChild(h);
+  var rows = el("div", "crows geo"); t.appendChild(rows);
+  rs.forEach(function (r) {
+    var loc = el("span", "loc", flag(r.cc) + (r.place || r.cn || r.cc || "—"));
+    var rr = crow(rows, r.source, loc); if (r.mismatch) rr.classList.add("x");
+    rr.title = (r.loc || "") + (r.note ? "\n" + r.note : "");
+  });
+  if (!(row.q && row.q.mm_installed)) { var n = el("div", "cnote", "MaxMind 未安装"); n.title = "设置环境变量 PROXY_TEST_MAXMIND_ACCOUNT / PROXY_TEST_MAXMIND_KEY 后自动下载"; t.appendChild(n); }
+  return t;
+}
+
+
+function speedTile(row) {
+  var xs = (row.x || {}).speed;
+  if (!xs || xs === "pending" || xs === "queued" || xs.error) {
+    var t0 = tile("速度", "约 10 秒", false); t0.classList.add("cempty");
+    t0.appendChild(hero("—", "ms 延迟"));
+    if (xs === "pending") t0.appendChild(el("div", "cnote busy-dot", "测速中"));
+    else if (xs === "queued") t0.appendChild(el("div", "cnote busy-dot", "排队中"));
+    else { t0.appendChild(actBtn(xs ? "重测" : "测速", function () { runExtra(row, "speed"); })); if (xs) { var e = el("div", "cnote fail-t", xs.error); e.title = xs.error; t0.appendChild(e); } }
+    t0.appendChild(el("div", "chint", "延迟、波动、下载带宽"));
+    return t0;
+  }
+  var hot = xs.grade === "slow" || xs.grade === "fail" || xs.fails > 0;
+  var t = tile("速度", linkBtn("重测", function () { runExtra(row, "speed"); }), hot);
+  t.appendChild(hero(xs.rtt_med !== undefined ? Math.round(xs.rtt_med) : "—", "ms 延迟"));
+  var rows = el("div", "crows"); t.appendChild(rows);
+  if (xs.mbps !== undefined) crow(rows, "下载", xs.mbps.toFixed(1) + " Mbps", xs.mbps < 2 ? "x" : null);
+  else crow(rows, "下载", "失败", "x").title = xs.dl_error || "";
+  if (xs.jitter !== undefined) crow(rows, "波动", "± " + Math.round(xs.jitter) + " ms", xs.jitter > 150 ? "x" : null);
+  crow(rows, "成功", (xs.samples || 0) + " / " + ((xs.samples || 0) + (xs.fails || 0)), xs.fails ? "x" : null);
+  crow(rows, "协议", (xs.mode || "").toUpperCase());
+  t.title = "经代理请求 speed.cloudflare.com 测得;结果和测试台所在网络有关,用于横向比较代理快慢";
+  return t;
+}
+
+function connCard(row) {
+  var d = row.data, card = el("div", "pcard");
+  var h = el("div", "pch");
+  var id = el("div", "pid", maskLine(row.input)); id.title = maskLine(row.input); h.appendChild(id);
+  if (d) h.appendChild(ctag("st " + ((VERDICT_CLS[d.verdict] || "t-fail").replace("t-", "")), VERDICT[d.verdict] || d.verdict));
+  else h.appendChild(ctag("st pend busy-dot", "检测中"));
+  h.appendChild(protoCell(d));
+  var f = el("div", "pfacts"), g = row.geo || {}, ex = (d && d.exit) || {};
+  function fact(k, v, cls) { if (!v) return; var s = el("span"); s.appendChild(el("span", "k", k)); s.appendChild(el("span", cls || null, v)); f.appendChild(s); }
+  var connected = d && ex.ip;
+  if (d) {
+    var loc = (g.loc_cn || ex.cn || "");
+    fact(connected ? "出口" : "服务器", (flag(g.country) || "") + (loc || "—"));
+    if (connected && ex.ip !== hostOf(row.input)) fact("IP", ex.ip, "mono");
+    fact("运营商", g.org || g.as_name || ex.org || "");
+    if (f.lastChild && f.lastChild.textContent.indexOf("运营商") === 0) { f.lastChild.className = "org"; f.lastChild.title = g.org || g.as_name || ex.org || ""; }
+    if (d.auth_source) fact("账密", AUTH_TXT[d.auth_source] || d.auth_source);
+    fact("耗时", fmtMs(d.total_ms));
+  }
+  h.appendChild(f);
+  if (d) { var lk = linkBtn(row.open ? "收起" : "连通详情", function () { row.open = !row.open; renderConn(); }); lk.classList.add("pact"); h.appendChild(lk); }
+  card.appendChild(h);
+  if (d && row.open) card.appendChild(connDetail(row));
+  if (!d) { var sk = el("div", "ctiles"); ["欺诈分", "地区", "速度"].forEach(function (n) { var t = tile(n); skel(t, 3); sk.appendChild(t); }); card.appendChild(sk); return card; }
+  if (!connected) {
+    var w = el("div", "pmsg", d.verdict_text || "代理没连通,查不了 IP 质量"); card.appendChild(w); return card;
+  }
+  var q = row.q;
+  if (!q || q === "pending" || q.error) {
+    var tl = el("div", "ctiles");
+    ["欺诈分", "地区"].forEach(function (n) {
+      var t = tile(n);
+      if (q === "pending") skel(t, 3);
+      else { t.appendChild(hero("—", "")); t.appendChild(actBtn(q ? "重试" : "查 IP 质量", function () { runQuality(row); }));
+             if (q && q.error) t.appendChild(el("div", "cnote fail-t", q.error)); }
+      tl.appendChild(t);
+    });
+    tl.appendChild(speedTile(row)); card.appendChild(tl); return card;
+  }
+  var tiles = el("div", "ctiles");
+  tiles.appendChild(fraudTile(row)); tiles.appendChild(geoTile(row)); tiles.appendChild(speedTile(row));
+  card.appendChild(tiles);
+  return card;
+}
+
 function geoLines(row) {
   var d = row.data || {}, g = row.geo || {}, ex = d.exit || {};
   var ip = ex.ip || g.ip || "";
@@ -1388,44 +1708,8 @@ function geoLines(row) {
   return out;
 }
 
-function connRow(row, i) {
-  var d = row.data, tr = el("tr", d ? "" : "pending");
-  var tdP = el("td", "mono", maskLine(row.input)); tdP.title = maskLine(row.input); tr.appendChild(tdP);
-  var tdS = el("td");
-  if (d) tdS.appendChild(el("span", "tag " + (VERDICT_CLS[d.verdict] || "t-fail"), "● " + (VERDICT[d.verdict] || d.verdict)));
-  else tdS.appendChild(el("span", "tag t-pend busy-dot", "● 检测中"));
-  tr.appendChild(tdS);
-  var tdPr = el("td"); tdPr.appendChild(protoCell(d)); tr.appendChild(tdPr);
-  var tdG = el("td");
-  geoLines(row).forEach(function (x) { tdG.appendChild(el("div", x[0], x[1])); });
-  if (d && !tdG.childNodes.length) tdG.appendChild(el("div", "sub", "—"));
-  tr.appendChild(tdG);
-  var tdO = el("td"), g = row.geo || {}, ex = (d && d.exit) || {};
-  var org = g.org || g.as_name || g.asn || ex.org || "";
-  if (d && !ex.ip && d.verdict !== "full" && d.verdict !== "partial") {
-    var w = el("div", "sub", d.verdict_text || ""); w.style.whiteSpace = "normal"; tdO.appendChild(w);
-  } else {
-    if (org) tdO.appendChild(el("div", null, org));
-    if (g.timezone) tdO.appendChild(el("div", "sub", g.timezone));
-  }
-  tr.appendChild(tdO);
-  var tdA = el("td");
-  if (d && d.auth_source) tdA.appendChild(el("span", "tag t-p", AUTH_TXT[d.auth_source] || d.auth_source));
-  else tdA.textContent = d ? "—" : "";
-  tr.appendChild(tdA);
-  tr.appendChild(el("td", "mono", d ? fmtMs(d.total_ms) : ""));
-  var tdD = el("td");
-  if (d) {
-    var b = el("button", "link", row.open ? "收起" : "详情"); b.type = "button";
-    b.addEventListener("click", function () { row.open = !row.open; renderConn(); });
-    tdD.appendChild(b);
-  }
-  tr.appendChild(tdD);
-  return tr;
-}
-
 function connDetail(row) {
-  var d = row.data, tr = el("tr", "dt"), td = el("td"); td.colSpan = 8;
+  var d = row.data, box = el("div", "pdetail");
   var list = el("ul", "dl");
   function li(k, v, cls) { var x = el("li"); x.appendChild(el("span", "k", k)); x.appendChild(el("span", cls || null, v)); list.appendChild(x); }
   (d.steps || []).forEach(function (s) {
@@ -1449,18 +1733,16 @@ function connDetail(row) {
   var g = row.geo || {};
   if (g.loc_cn || g.loc_en) li("归属地", [g.loc_cn, g.loc_en].filter(Boolean).join(" / "));
   if (g.org || g.as_name) li("运营商", g.org || g.as_name);
+  if (g.risk) li("IP 风险", riskText(g.risk) + "(数据来源 ip-api.com,仅供参考)", g.risk.proxy ? "fail-t" : null);
   li("结论", d.verdict_text || VERDICT[d.verdict] || "");
-  td.appendChild(list); tr.appendChild(td);
-  return tr;
+  box.appendChild(list);
+  return box;
 }
 
 function renderConn() {
   var tb = $("conn-body"); tb.textContent = "";
-  if (!CONN.length) { var e = el("tr"), td = el("td", "empty", "还没有结果"); td.colSpan = 8; e.appendChild(td); tb.appendChild(e); }
-  CONN.forEach(function (row, i) {
-    tb.appendChild(connRow(row, i));
-    if (row.open && row.data) tb.appendChild(connDetail(row));
-  });
+  if (!CONN.length) tb.appendChild(el("div", "pempty", "还没有结果"));
+  CONN.forEach(function (row) { tb.appendChild(connCard(row)); });
   var done = CONN.filter(function (r) { return r.data; }).length;
   var okN = CONN.filter(function (r) { return r.data && (r.data.verdict === "full" || r.data.verdict === "partial"); }).length;
   $("conn-sum").textContent = !CONN.length ? "填好代理后点「开始检测」"
@@ -1469,7 +1751,8 @@ function renderConn() {
 }
 
 function runConn(lines) {
-  CONN = lines.map(function (l) { return { input: l, data: null, geo: null, open: false }; });
+  RUN_GEN++; XQ.speed.list = []; XQ.ipqs.list = [];
+  CONN = lines.map(function (l) { return { input: l, data: null, geo: null, q: null, x: {}, open: false }; });
   renderConn();
   return pool(CONN, 4, function (row) {
     return api("/api/test", { proxy: row.input, timeout: +$("opt-timeout").value || 10, targets: targetsList() })
@@ -1478,8 +1761,13 @@ function runConn(lines) {
       })
       .then(function (d) {
         row.data = d; renderConn();
-        /* 归属地:有出口 IP 查出口,没连通就查代理服务器本身 */
-        var ip = (d.exit && d.exit.ip) || (d.verdict !== "bad-input" ? hostOf(row.input) : "");
+        if (d.exit && d.exit.ip) {
+          /* 连通了:测速自动排队开始,IP 质量(含归属地)同时查 */
+          runExtra(row, "speed");
+          return runQuality(row);
+        }
+        /* 没连通:只查代理服务器本身在哪 */
+        var ip = d.verdict !== "bad-input" ? hostOf(row.input) : "";
         if (!ip) return;
         return api("/api/ipinfo", { ip: ip }).then(function (g) { if (!g.error) { row.geo = g; renderConn(); } }, function () {});
       });
@@ -1487,13 +1775,14 @@ function runConn(lines) {
 }
 
 $("btn-copy").addEventListener("click", function () {
-  var rows = [["代理", "状态", "HTTP", "HTTPS", "SOCKS5", "出口IP", "归属地", "运营商", "时区", "账密来源", "总耗时", "说明"].join("\t")];
+  var rows = [["代理", "状态", "HTTP", "HTTPS", "SOCKS5", "出口IP", "归属地", "运营商", "时区", "IP风险", "欺诈分(Scamalytics)", "多库地区", "账密来源", "总耗时", "说明"].join("\t")];
   CONN.forEach(function (r) {
     var d = r.data; if (!d) return;
     var p = {}; (d.steps || []).forEach(function (s) { p[s.key] = s.ok ? "通" : "不通"; });
     var g = r.geo || {}, e = d.exit || {};
     rows.push([r.input, VERDICT[d.verdict] || d.verdict, p.http || "", p.https || "", p.socks5 || "", e.ip || "",
-      [g.loc_cn || e.cn, g.loc_en || e.en].filter(Boolean).join(" "), g.org || e.org || "", g.timezone || "",
+      [g.loc_cn || e.cn, g.loc_en || e.en].filter(Boolean).join(" "), g.org || e.org || "", g.timezone || "", riskText(g.risk),
+      qText(r.q && r.q !== "pending" ? r.q : null)[0], qText(r.q && r.q !== "pending" ? r.q : null)[1],
       d.auth_source || "", fmtMs(d.total_ms), d.verdict_text || ""].join("\t"));
   });
   copyText(rows.join("\n"), $("btn-copy"), "复制结果");
@@ -1835,8 +2124,11 @@ $("btn-test").addEventListener("click", function () {
 
 /* ── 历史记录(每人一份,多台设备同步) ── */
 var HIST = { id: null };
-var ME = { user: null, team: false };
+var ME = { user: null, team: false, ipqs: false };
 
+function cleanX(x) {
+  var o = {}; Object.keys(x || {}).forEach(function (k) { if (x[k] !== "pending" && x[k] !== "queued") o[k] = x[k]; }); return o;
+}
 function snapshot() {
   var unlock = {};
   Object.keys(UL.cache).forEach(function (k) {
@@ -1848,7 +2140,7 @@ function snapshot() {
     unlock[k] = { proxy: en.proxy, mode: en.mode, results: res, exit: en.exit, modes: en.modes, exitErr: en.exitErr };
   });
   return { v: 2, tab: TAB, input: $("proxy-input").value, targets: $("opt-targets").value,
-           conn: CONN.filter(function (r) { return r.data; }).map(function (r) { return { input: r.input, data: r.data, geo: r.geo }; }),
+           conn: CONN.filter(function (r) { return r.data; }).map(function (r) { return { input: r.input, data: r.data, geo: r.geo, q: r.q === "pending" ? null : r.q, x: cleanX(r.x) }; }),
            unlock: unlock,
            unlockOptions: Array.prototype.map.call($("ul-proxy").options, function (o) { return o.value; }),
            unlockCur: $("ul-proxy").value, unlockMode: $("ul-mode").value };
@@ -1870,7 +2162,12 @@ function saveHistory() {
   var title = maskLine(lines[0]) + (lines.length > 1 ? " 等 " + lines.length + " 条" : "");
   var body = { title: title, summary: parts.join(" · "), data: d };
   if (HIST.id) { body.id = HIST.id; api("/api/history/update", body).catch(function () {}); }
-  else api("/api/history/save", body).then(function (r) { HIST.id = r.id; }).catch(function () {});
+  else if (HIST.saving) HIST.again = true;  /* 第一次保存还没返回编号:等它回来再更新,免得存成两条 */
+  else {
+    HIST.saving = true;
+    api("/api/history/save", body).then(function (r) { HIST.id = r.id; }).catch(function () {})
+      .then(function () { HIST.saving = false; if (HIST.again) { HIST.again = false; saveHistory(); } });
+  }
 }
 
 function restoreHistory(h) {
@@ -1879,7 +2176,7 @@ function restoreHistory(h) {
   $("proxy-input").value = d.input || "";
   $("opt-targets").value = d.targets || "";
   if (d.v === 2) {
-    CONN = (d.conn || []).map(function (r) { return { input: r.input, data: r.data, geo: r.geo, open: false }; });
+    CONN = (d.conn || []).map(function (r) { return { input: r.input, data: r.data, geo: r.geo, q: r.q || null, x: r.x || {}, open: false }; });
   } else {
     /* 旧版记录:连通性和归属地分开存的 */
     var ips = {}; (d.ip || []).forEach(function (g) { if (g && g.ip) ips[g.ip] = g; });
