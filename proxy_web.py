@@ -36,6 +36,7 @@ import proxy_test as core
 import team
 import unlock_check
 import ip_quality
+import egress_check
 
 unlock_check.EXTRA_SITES = team.custom_sites
 
@@ -850,6 +851,8 @@ class Handler(BaseHTTPRequestHandler):
             return ip_quality.extra(p, ip_quality.env_cfg())
         if path == "/api/speed":
             return ip_quality.speed(p)
+        if path == "/api/egress":
+            return egress_check.check(p)
         if path == "/api/unlock/prepare":
             return unlock_check.prepare(p)
         if path == "/api/unlock/site":
@@ -1140,6 +1143,17 @@ tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
 .ctile{padding:16px 22px 18px;border-right:1px solid var(--line);display:flex;flex-direction:column;min-width:0}
 .ctile:last-child{border-right:0}
 .ctile.hot{background:linear-gradient(180deg,#FFF6F6,#FFFBFB)}
+.segbar{margin:0 20px 14px;padding:9px 16px;border-radius:12px;background:var(--pl);display:flex;flex-wrap:wrap;align-items:center;gap:6px 22px;font-size:13px;color:var(--ink)}
+.segbar>span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.segbar .k{color:var(--ink3)}
+.segbar .segname{color:var(--p3);font-weight:600}
+.segbar .mono{font-family:var(--mono)}
+.segbar .segv{font-weight:700}.segbar .segv.ok{color:var(--ok)}.segbar .segv.warn{color:var(--warn)}.segbar .segv.bad{color:var(--bad)}
+.cth .clink{color:var(--ink3);text-decoration:none;transition:color .15s}.cth .clink:hover{color:var(--p3)}
+.segbar .segt{margin-left:auto;color:var(--ink3);font-size:12px}
+.egbar{margin:0 20px 16px}
+.egbar .egv.ok{color:var(--ok)}.egbar .egv.warn{color:var(--warn)}.egbar .egv.bad{color:var(--bad)}.egbar .egv{font-weight:600;white-space:normal}
+.egbar .egips{font-family:var(--mono);font-size:12px;color:var(--ink2);white-space:normal}
 .cth{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:22px;margin-bottom:10px}
 .cth b{font-size:12.5px;font-weight:600;color:var(--ink2)}
 .cth .cmeta{font-size:12px;color:var(--ink3)}
@@ -1508,7 +1522,7 @@ function qText(q) {
 }
 function qBtn(text, onClick) { var b = el("button", "link", text); b.type = "button"; b.addEventListener("click", onClick); return b; }
 /* 测速会占代理带宽:排队执行,换一批代理时旧的排队作废 */
-var XQ = { speed: { limit: 2, run: 0, list: [] }, ipqs: { limit: 2, run: 0, list: [] } };
+var XQ = { speed: { limit: 2, run: 0, list: [] }, ipqs: { limit: 2, run: 0, list: [] }, egress: { limit: 2, run: 0, list: [] } };
 var RUN_GEN = 0;
 function runExtra(row, which) {
   var ip = qIp(row); if (!ip) return;
@@ -1525,6 +1539,7 @@ function xqNext(which) {
     (function (row) {
       q.run++; row.x[which] = "pending"; renderConn();
       var req = which === "speed" ? api("/api/speed", { proxy: row.input })
+              : which === "egress" ? api("/api/egress", { proxy: row.input })
                                   : api("/api/quality/extra", { ip: qIp(row), which: which });
       req.catch(function (e) { return { error: (e && e.message) || String(e) }; })
          .then(function (r) { row.x[which] = r; q.run--; renderConn(); saveHistory(); xqNext(which); });
@@ -1574,26 +1589,39 @@ function fraudTile(row) {
   var q = row.q, sc = (q && q.scam) || {}, x = row.x || {};
   if (sc.error) { var te = tile("欺诈分", "Scamalytics", false); te.appendChild(hero("—", "/ 100")); te.appendChild(el("div", "cnote fail-t", sc.error)); return te; }
   var bl = sc.blacklists || [], hot = sc.level !== "low" || bl.length > 0;
-  var t = tile("欺诈分", "Scamalytics", hot), lv = LV_TAG[sc.level] || ["grey", ""];
+  var hm = "Scamalytics";
+  if (sc.url) { hm = el("a", "cmeta clink", "Scamalytics ↗"); hm.href = sc.url; hm.target = "_blank"; hm.rel = "noopener"; hm.title = "在 Scamalytics 打开这个 IP"; }
+  var t = tile("欺诈分", hm, hot), lv = LV_TAG[sc.level] || ["grey", ""];
   t.appendChild(hero(sc.score, "/ 100", LV_COLOR[sc.level], ctag(lv[0], lv[1])));
   var m = el("div", "cmeter"), b = el("b"); b.style.width = Math.max(2, sc.score) + "%"; b.style.background = LV_COLOR[sc.level] || "var(--ink3)";
   m.appendChild(b); [25, 50, 75].forEach(function (p) { var i = el("i"); i.style.left = p + "%"; m.appendChild(i); }); t.appendChild(m);
   var sca = el("div", "cscale"); ["0", "25", "50", "75", "100"].forEach(function (s) { sca.appendChild(el("span", null, s)); }); t.appendChild(sca);
   var rows = el("div", "crows"); t.appendChild(rows);
-  var blv = bl.length ? tagsBox(bl.map(function (n) { return ctag("bad", n); })) : el("span", null, "0 / 5");
-  crow(rows, "黑名单", blv).title = "Firehol、IP2Proxy、IPsum、Spamhaus、X4Bnet";
+  /* 2026-11-30 精简:黑名单合并(Scamalytics 5 个 + DNS 9 个);去掉 ip-api 行(已算进综合评分);用途只列有问题的 */
+  var om = q && q.onems, omOk = om && !om.error && om.score !== undefined && om.score !== null;
+  var blAll = bl.concat(omOk ? (om.dnsbl_listed || []) : []), blN = 5 + (omOk ? (om.dnsbl_total || 0) : 0);
+  var blv = blAll.length ? tagsBox(blAll.map(function (n) { return ctag("bad", n); })) : el("span", null, "0 / " + blN);
+  crow(rows, "黑名单", blv).title = "Firehol、IP2Proxy、IPsum、Spamhaus、X4Bnet" + (omOk ? ";SpamCop、DroneBL、Barracuda、PSBL、Mailspike、UCEPROTECT 等 DNS 黑名单" : "");
   var flags = (sc.proxy_flags || []).map(function (f) { return ctag(/公共|Tor/.test(f) ? "bad" : "warn", f); });
   if (sc.datacenter === "Yes") flags.push(ctag("warn", "机房"));
   if (sc.residential_proxy) flags.push(ctag("warn", "代理网络", "Scamalytics 见过这个 IP 在代理网络里被使用" + (sc.rp_last_seen ? ",最近 " + sc.rp_last_seen : "")));
   crow(rows, "代理识别", flags.length ? tagsBox(flags) : ctag("ok", "未识别"));
-  var g = row.geo || {};
-  if (g.risk) {
-    var rf = [];
-    if (g.risk.proxy) rf.push(ctag("warn", "代理", RISK_TIP));
-    if (g.risk.hosting) rf.push(ctag("grey", "机房"));
-    if (g.risk.mobile) rf.push(ctag("grey", "移动网络"));
-    crow(rows, "ip-api", rf.length ? tagsBox(rf) : ctag("ok", "未标记"));
-  }
+  if (omOk) {
+    var gcls = { A: "ok", B: "ok", C: "warn", D: "bad", E: "bad", F: "bad" }[om.grade] || "grey";
+    var ob = el("span", "ctags");
+    ob.appendChild(ctag(gcls, om.grade + " 级 · " + om.score, "汇总十几个 IP 情报源和 9 个 DNS 黑名单的评分,满分 100,越高越干净(来自 ipqs.1ms.dog)"));
+    if (om.native === true) ob.appendChild(ctag("ok", "原生 IP", "注册地和实际位置一致(" + (om.reg_cc || "") + ")"));
+    else if (om.native === false) ob.appendChild(ctag("warn", "广播 IP", "注册地 " + (om.reg_cc || "?") + ",实际在 " + (om.cc || "?")));
+    var ol = el("a", "link", "详情"); ol.href = om.link; ol.target = "_blank"; ol.rel = "noopener"; ob.appendChild(ol);
+    crow(rows, "综合评分", ob);
+    var uses = om.uses || [], badU = uses.filter(function (u) { return u.lv === "bad"; }), warnU = uses.filter(function (u) { return u.lv === "warn"; });
+    var tip = uses.map(function (u) { return (u.lv === "good" ? "✓ " : u.lv === "bad" ? "✗ " : "? ") + u.name + ":" + (u.why || u.lv_text); }).join("\n");
+    var ut = badU.map(function (u) { return ctag("bad", "不适合" + u.name, u.why); });
+    if (warnU.length) ut.push(ctag("warn", warnU.length === 1 ? "需注意" + warnU[0].name : warnU.length + " 项需注意", warnU.map(function (u) { return u.name + ":" + u.why; }).join("\n")));
+    if (!ut.length && uses.length) ut.push(ctag("ok", "都适合"));
+    if (ut.length) crow(rows, "用途", tagsBox(ut)).title = tip;
+    if (om.grade && "CDEF".indexOf(om.grade) >= 0) t.classList.add("hot");
+  } else if (om && om.error) crow(rows, "综合评分", el("span", "fail-t", om.error));
   if (ME.ipqs || x.ipqs) {
     var xi = x.ipqs, v;
     if (!xi) v = linkBtn("查 IPQS", function () { runExtra(row, "ipqs"); });
@@ -1602,7 +1630,6 @@ function fraudTile(row) {
     else { var l2 = LV_TAG[xi.level] || ["grey", ""]; v = tagsBox([ctag(l2[0], xi.score + " · " + l2[1])].concat((xi.flags || []).map(function (f) { return ctag("warn", f); }))); }
     crow(rows, "IPQS", v);
   }
-  if (sc.url) { var a = el("a", "link cfoot", "打开 Scamalytics"); a.href = sc.url; a.target = "_blank"; a.rel = "noopener"; t.appendChild(a); }
   return t;
 }
 
@@ -1691,7 +1718,31 @@ function connCard(row) {
   var tiles = el("div", "ctiles");
   tiles.appendChild(fraudTile(row)); tiles.appendChild(geoTile(row)); tiles.appendChild(speedTile(row));
   card.appendChild(tiles);
+  card.appendChild(egressStrip(row));
   return card;
+}
+
+/* 出口一致性(思路来自开源 egresslens):各网站看到的出口 IP / 国家是否一致 */
+function egressStrip(row) {
+  var b = el("div", "segbar egbar"), e = (row.x || {}).egress;
+  b.appendChild(el("b", "segname", "出口一致性"));
+  b.title = "经这条代理同时访问 10 个 IP 查询站、7 个 AI 服务、6 个常用网站,看它们看到的出口 IP 和国家是否一致";
+  if (!e || e === "queued" || e === "pending") {
+    b.appendChild(el("span", "busy-dot sub", e ? "正在让 23 个网站看出口 IP" : "等待中"));
+    return b;
+  }
+  if (e.error) { var f = el("span", "fail-t", e.error); b.appendChild(f); b.appendChild(linkBtn("重测", function () { runExtra(row, "egress"); })); return b; }
+  var cls = { ok: "ok", rotate: "warn", mixed: "bad" }[e.verdict] || "grey";
+  b.appendChild(el("span", "egv " + cls, e.text));
+  if (e.ip_count > 1) {
+    var lines = Object.keys(e.ips).sort(function (a, c) { return e.ips[c].length - e.ips[a].length; })
+      .map(function (ip) { return ip + "(" + e.ips[ip].join("、") + ")"; });
+    b.appendChild(el("span", "egips", lines.join(";")));
+  }
+  var fails = (e.rows || []).filter(function (r) { return r.error; });
+  if (fails.length) { var fs = el("span", "sub", fails.length + " 个没测到"); fs.title = fails.map(function (r) { return r.name + ":" + r.error; }).join("\n"); b.appendChild(fs); }
+  var re = linkBtn("重测", function () { runExtra(row, "egress"); }); re.classList.add("segt"); b.appendChild(re);
+  return b;
 }
 
 function geoLines(row) {
@@ -1751,7 +1802,7 @@ function renderConn() {
 }
 
 function runConn(lines) {
-  RUN_GEN++; XQ.speed.list = []; XQ.ipqs.list = [];
+  RUN_GEN++; XQ.speed.list = []; XQ.ipqs.list = []; XQ.egress.list = [];
   CONN = lines.map(function (l) { return { input: l, data: null, geo: null, q: null, x: {}, open: false }; });
   renderConn();
   return pool(CONN, 4, function (row) {
@@ -1763,7 +1814,7 @@ function runConn(lines) {
         row.data = d; renderConn();
         if (d.exit && d.exit.ip) {
           /* 连通了:测速自动排队开始,IP 质量(含归属地)同时查 */
-          runExtra(row, "speed");
+          runExtra(row, "speed"); runExtra(row, "egress");
           return runQuality(row);
         }
         /* 没连通:只查代理服务器本身在哪 */

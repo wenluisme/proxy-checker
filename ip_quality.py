@@ -470,6 +470,78 @@ def _row(source, d, note=""):
     return {"source": source, "cc": (d.get("cc") or "").upper(), "city": d.get("city", ""), "loc": loc, "note": note}
 
 
+# ──────────────────────────── 1ms IPQS(ipqs.1ms.dog,开源 yt1988/ip-quality-test) ────────────────────────────
+# 免 key 汇总十几个情报源 + 9 个 DNS 黑名单,给 0–100 综合分(越高越干净)和 A–F 等级,以及各用途适合度。
+_ONEMS_USES = {"stream": "流媒体", "ai": "AI 服务", "captcha": "少验证码", "account": "注册/养号", "mail": "发邮件"}
+_ONEMS_LV = {"good": "适合", "warn": "一般", "bad": "不适合"}
+_ONEMS_WHY = {
+    "u_stream_ok": "没被标记,流媒体一般能用", "u_stream_vpn": "多数来源标记为 VPN/代理,流媒体大多会拦",
+    "u_stream_dc": "机房 IP,流媒体常拦", "u_stream_flag": "有来源标记代理,流媒体可能拦",
+    "u_stream_geo": "注册地和实际位置不同(或各库国家不一),可能被判错地区",
+    "u_ai_ok": "AI 服务一般能用", "u_ai_region": "所在国家不在 AI 服务支持范围",
+    "u_ai_risk": "风险分高或是 Tor,AI 服务可能直接拒绝", "u_ai_dc": "机房 IP 且有代理标记,AI 服务可能要验证",
+    "u_captcha_ok": "很少遇到验证码", "u_captcha_some": "会遇到一些验证码", "u_captcha_bad": "验证码会很多",
+    "u_account_ok": "注册/养号风险低", "u_account_some": "有代理标记或是机房,注册/养号有风险",
+    "u_account_bad": "风险分高或有滥用记录,不适合注册/养号",
+    "u_mail_ok": "发信条件正常", "u_mail_listed": "在 DNS 黑名单里,发信会被拒",
+    "u_mail_home": "家宽 IP,邮件服务商通常不收", "u_mail_rdns": "没有反向解析,发信易进垃圾箱",
+    "u_mail_fcrdns": "反向解析对不上,发信易进垃圾箱",
+}
+_ONEMS_NOTES = {
+    "n_anon": "{n} 个来源标记为代理/VPN", "n_noanon": "没有来源标记为代理/VPN", "n_tor": "Tor 出口",
+    "n_type_hosting": "网络类型:机房", "n_type_residential": "网络类型:家宽", "n_type_mobile": "网络类型:移动网络",
+    "n_type_business": "网络类型:企业", "n_type_education": "网络类型:教育网", "n_type_government": "网络类型:政府",
+    "n_type_guess": "网络类型是推测的", "n_cgnat": "移动网络,多人共用出口很常见",
+    "n_native": "原生 IP(注册地 {reg})", "n_broadcast": "广播 IP(注册地 {reg},实际在 {cc})",
+    "n_broadcast_as": "广播 IP(ASN 注册在 {reg},实际在 {cc})", "n_geo_split": "各库国家不一致:{list}",
+    "n_risk_low": "风险分低({v})", "n_risk_mid": "风险分中等({v})", "n_risk_high": "风险分高({v})",
+    "n_abuser": "{n} 个来源有滥用/攻击记录", "n_dnsbl_ok": "{of} 个 DNS 黑名单都没收录",
+    "n_dnsbl": "被 {n}/{of} 个 DNS 黑名单收录:{list}", "n_lists": "在公开恶意 IP 列表里出现 {v} 次(IPsum)",
+    "n_drop": "在 Spamhaus DROP 列表里", "n_asndrop": "所属 ASN 在 Spamhaus ASN-DROP 列表里",
+    "n_torrelay": "是 Tor 中继", "n_unannounced": "网段没有在公网路由里宣告", "n_rpki_invalid": "路由 RPKI 校验失败",
+    "n_fcrdns_no": "反向解析对不上", "n_relay": "Apple 专用代理(iCloud Private Relay)出口", "n_bogon": "保留/未分配地址",
+    "n_edge": "CDN 边缘地址", "n_cloud": "云厂商网段:{p}", "n_near_bad": "同 /24 网段里有被标记的 IP",
+    "n_near_dc": "同 /24 网段几乎都是机房 IP", "n_near": "同 /24 网段情况", "n_route_low": "只有 {seen}/{of} 个路由观测点看得到这个网段",
+    "n_route_moas": "网段被 {n} 个 ASN 同时宣告", "n_otx_white": "在 OTX 白名单", "n_otx": "被 {n} 条威胁情报提到(OTX)",
+    "n_otx_some": "被 {n} 条威胁情报提到(OTX)", "n_anycast": "Anycast 地址", "n_scan_tags": "扫描标签:{list}",
+    "n_ports": "开放端口:{list}", "n_risky_ports": "开放了高风险端口:{list}",
+}
+
+
+def _onems_note(n):
+    k, p = n.get("k", ""), n.get("p") or {}
+    p = {a: ("、".join(map(str, b[:8])) if isinstance(b, list) else b) for a, b in p.items()}
+    t = _ONEMS_NOTES.get(k)
+    if not t:
+        return ""
+    try:
+        return t.format(**p)
+    except (KeyError, IndexError):
+        return t.split("{")[0].strip()
+
+
+def onems(ip, timeout=40):
+    """ipqs.1ms.dog 的 JSON 接口(免 key;新查询每分钟限 20 次,命中它的缓存不限)。"""
+    j = json.loads(_http_get("https://ipqs.1ms.dog/api/check?format=json&ip=" + urllib.parse.quote(ip), timeout,
+                             {"Accept": "application/json"}))
+    if j.get("error"):
+        raise RuntimeError({"rate": "查询太频繁,被限流了,稍后再试"}.get(j["error"], j["error"]))
+    sm = j.get("summary") or {}
+    listed = [b.get("name") or b.get("id") for b in (j.get("dnsbl") or []) if b.get("listed")]
+    uses = []
+    for k, v in (j.get("uses") or {}).items():
+        if k in _ONEMS_USES and isinstance(v, dict):
+            uses.append({"k": k, "name": _ONEMS_USES[k], "lv": v.get("lv", ""), "lv_text": _ONEMS_LV.get(v.get("lv"), ""),
+                         "why": _ONEMS_WHY.get(v.get("why"), "")})
+    notes = [{"lv": n.get("lv", ""), "text": _onems_note(n)} for n in (j.get("notes") or [])]
+    conf = j.get("confidence") or {}
+    return {"score": j.get("score"), "grade": j.get("grade", ""), "type": sm.get("type", ""),
+            "native": sm.get("native"), "reg_cc": sm.get("regCc", ""), "cc": sm.get("cc", ""), "city": sm.get("city", ""),
+            "org": sm.get("org", ""), "dnsbl_listed": listed, "dnsbl_total": len(j.get("dnsbl") or []),
+            "uses": uses, "notes": [n for n in notes if n["text"]], "sources": conf.get("sources"),
+            "link": "https://ipqs.1ms.dog/?ip=" + ip}
+
+
 # ──────────────────────────── 汇总(自动查的部分) ────────────────────────────
 _POOL = ThreadPoolExecutor(max_workers=12)
 
@@ -481,11 +553,12 @@ def quality(payload, geo_fn=None):
     gf = _POOL.submit(geo_fn, ip) if (g is None and geo_fn) else None
     hit = _cget(("q", ip), 6 * 3600)
     if hit is None:
-        jobs = {"scam": _POOL.submit(scamalytics, ip), "i2l": _POOL.submit(ip2location, ip)}
+        jobs = {"scam": _POOL.submit(scamalytics, ip), "i2l": _POOL.submit(ip2location, ip),
+                "onems": _POOL.submit(onems, ip)}
         hit = {"ip": ip}
         for k, f in jobs.items():
             try:
-                hit[k] = f.result(timeout=20)
+                hit[k] = f.result(timeout=45 if k == "onems" else 20)
             except Exception as e:
                 hit[k] = {"error": _errtext(e)}
         try:
@@ -493,7 +566,7 @@ def quality(payload, geo_fn=None):
         except Exception as e:
             hit["mm"] = {"error": "MaxMind 离线库读取失败:" + _errtext(e)}
         hit["at"] = time.strftime("%Y-%m-%d %H:%M")
-        if not (hit["scam"].get("error") or hit["i2l"].get("error")):  # 有失败的不缓存,下次重查
+        if not (hit["scam"].get("error") or hit["i2l"].get("error") or hit["onems"].get("error")):  # 有失败的不缓存,下次重查
             _cput(("q", ip), hit)
     out = dict(hit)
     if gf is not None:

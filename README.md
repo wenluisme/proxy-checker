@@ -3,11 +3,12 @@
 A proxy checking tool written with the Python standard library only — no third-party dependencies to install.
 
 - **Proxy check**: tests whether an authenticated proxy can log in and connect over HTTP, HTTPS and SOCKS5, and shows the exit IP's country, city, ISP and time zone.
-- **IP quality**: for every working proxy, the exit IP is checked automatically — fraud score, risk level, public blacklists (Spamhaus, Firehol, IP2Proxy, IPsum, X4Bnet) and proxy/VPN/datacenter flags from Scamalytics; a side-by-side location comparison across ipinfo, ip-api, MaxMind GeoLite, IP2Location and DB-IP that highlights databases disagreeing on the country; optional IPQS fraud score.
+- **IP quality**: for every working proxy, the exit IP is checked automatically — fraud score, risk level, public blacklists (Spamhaus, Firehol, IP2Proxy, IPsum, X4Bnet) and proxy/VPN/datacenter flags from Scamalytics; a side-by-side location comparison across ipinfo, ip-api, MaxMind GeoLite, IP2Location and DB-IP that highlights databases disagreeing on the country; optional IPQS fraud score. An **overall score** (0–100, grade A–F) from [ipqs.1ms.dog](https://ipqs.1ms.dog) combines a dozen IP intelligence sources and 9 DNS blocklists, tells native from broadcast IPs, and rates fitness for streaming, AI services, captchas, account sign-up and email.
+- **Exit consistency**: through the same proxy, 10 IP lookup sites, 7 AI services (ChatGPT, Claude, Grok…) and 6 popular sites report the exit IP and country they see. The verdict is stable, rotating (different IPs in one country — usually no sticky session) or inconsistent (different countries). Runs automatically after each successful check.
 - **Speed test**: latency (5 requests over one reused connection: median, min, max, jitter) and download bandwidth through the proxy to `speed.cloudflare.com`, in about 10 seconds. Runs automatically after each successful check.
 - **Site unlock test**: opens common websites through the proxy (AI tools, social media, search, payments, e-commerce, streaming, etc.) and reports whether each one loads, is region-restricted, or triggers a human-verification challenge, with a plain-language reason and suggestion when it fails.
 - **Web UI**: local mode needs no login; team mode (`--server`) adds user accounts, shared custom sites, and per-user test history.
-- **MCP server**: `proxy_mcp.py` exposes five tools — `test_proxy`, `lookup_ip`, `test_unlock`, `check_ip_quality` and `test_speed` — for AI assistants such as Claude.
+- **MCP server**: `proxy_mcp.py` exposes six tools — `test_proxy`, `lookup_ip`, `test_unlock`, `check_ip_quality`, `test_speed` and `check_egress` — for AI assistants such as Claude.
 
 > The web UI and result messages are currently in Chinese.
 
@@ -48,7 +49,7 @@ Put a `sites.json` file (`{"sites": [...]}`, same format as `DEFAULT_SITES` in `
 
 Only test proxies you own or are authorized to use. Results are based on how each website's public pages respond and are for reference only.
 
-IP quality data comes from third-party services (Scamalytics public IP pages, ip2location.io's keyless API, ip-api.com, ipinfo.io, IPQS) and is subject to their terms and rate limits; databases often disagree, so treat scores as indicators. This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com.
+IP quality data comes from third-party services (Scamalytics public IP pages, ip2location.io's keyless API, ip-api.com, ipinfo.io, IPQS, and the free ipqs.1ms.dog API by [yt1988/ip-quality-test](https://github.com/yt1988/ip-quality-test), limited to 20 fresh lookups per minute) and is subject to their terms and rate limits; databases often disagree, so treat scores as indicators. The exit consistency check follows the idea and probe list of [yt1988/egresslens](https://github.com/yt1988/egresslens) (MIT). This product includes GeoLite Data created by MaxMind, available from https://www.maxmind.com.
 
 ## License
 

@@ -29,13 +29,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import proxy_web  # 复用 run_test / lookup_ip
 import unlock_check  # 解锁测试
 import ip_quality  # IP 质量 / 测速
+import egress_check  # 出口一致性
 
 
 def _sites():
     """当前解锁测试清单:[(id, 分组, 名称, 备注)]。"""
     return [(s["id"], s["group"], s["name"], "") for s in unlock_check.site_list()]
 
-SERVER_INFO = {"name": "proxy-tester", "version": "3.2"}
+SERVER_INFO = {"name": "proxy-tester", "version": "3.3"}
 
 TOOLS = [
     {
@@ -121,7 +122,8 @@ TOOLS = [
         "description": (
             "查 IP 纯净度 / 欺诈值(客户最常用的几家,全部免费源):"
             "Scamalytics 欺诈分与风险等级、公开黑名单(Spamhaus / Firehol / IP2Proxy / IPsum / X4Bnet)、"
-            "是否被识别为 VPN / 代理 / 机房;多库地区对比(ipinfo、ip-api、MaxMind、IP2Location、DB-IP,"
+            "是否被识别为 VPN / 代理 / 机房;综合评分(ipqs.1ms.dog 汇总十几个情报源 + 9 个 DNS 黑名单,A–F 等级,"
+            "流媒体 / AI / 验证码 / 注册养号 / 发邮件适合度,原生或广播 IP);多库地区对比(ipinfo、ip-api、MaxMind、IP2Location、DB-IP,"
             "标出国家不一致的库)。可选 IPQS 欺诈分(需要环境变量 PROXY_TEST_IPQS_KEY)。"
             "传 IP;也可以传代理,会先测出出口 IP 再查。"
         ),
@@ -145,6 +147,22 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "proxy": {"type": "string", "description": "要测的代理,一条;静态 IP 只需传 IP"},
+                "mode": {"type": "string", "enum": ["auto", "http", "socks5"], "description": "协议,默认 auto"},
+            },
+            "required": ["proxy"],
+        },
+    },
+    {
+        "name": "check_egress",
+        "description": (
+            "出口一致性检测:经同一条代理同时访问 10 个 IP 查询站、7 个 AI 服务(ChatGPT/Claude/Grok 等)和 6 个常用网站,"
+            "看每个网站看到的出口 IP 和国家是否一致。判断:出口稳定 / 出口 IP 不固定(轮换代理没开粘性会话)/ "
+            "出口混乱(不同网站看到不同国家)。约 5–15 秒。客户说「ChatGPT 识别的国家不对」「账号老换 IP 被风控」时用。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proxy": {"type": "string", "description": "要测的代理,一条(格式同 test_proxy);静态 IP 只需传 IP"},
                 "mode": {"type": "string", "enum": ["auto", "http", "socks5"], "description": "协议,默认 auto"},
             },
             "required": ["proxy"],
@@ -186,6 +204,25 @@ def fmt_quality(ip, want_ipqs):
         if sc.get("residential_proxy"):
             flags.append("出现在代理网络里" + (f"(最近 {sc['rp_last_seen']})" if sc.get("rp_last_seen") else ""))
         out.append("代理识别:" + ("、".join(flags) if flags else "未被识别为代理"))
+    om = q.get("onems") or {}
+    if om.get("error"):
+        out.append(f"综合评分:查询失败({om['error']})")
+    elif om:
+        typ = {"hosting": "机房", "residential": "家宽", "mobile": "移动", "business": "企业",
+               "education": "教育网", "government": "政府"}.get(om.get("type"), om.get("type") or "未知")
+        nat = "原生 IP" if om.get("native") is True else ("广播 IP" if om.get("native") is False else "")
+        out.append(f"综合评分 {om.get('grade')} 级 {om.get('score')}/100(汇总十几个情报源,越高越干净),{typ}"
+                   + (f",{nat}" if nat else "") + f",参考 {om.get('sources') or '?'} 个来源")
+        bl = om.get("dnsbl_listed") or []
+        out.append(f"  DNS 黑名单:" + (f"⚠ 被 {len(bl)}/{om.get('dnsbl_total')} 个收录:" + "、".join(bl) if bl
+                                      else f"{om.get('dnsbl_total')} 个都没收录"))
+        if om.get("uses"):
+            mk = {"good": "✓", "warn": "⚠", "bad": "✗"}
+            out.append("  适合度:" + ";".join(f"{mk.get(u['lv'], '·')}{u['name']}{u['lv_text']}" for u in om["uses"]))
+            for u in om["uses"]:
+                if u["lv"] in ("warn", "bad") and u.get("why"):
+                    out.append(f"    {u['name']}:{u['why']}")
+        out.append(f"  详情:{om.get('link')}")
     gc = q.get("geo_compare") or {}
     if gc.get("rows"):
         head = "国家一致" if gc.get("consistent") else "⚠ 国家不一致"
@@ -208,6 +245,24 @@ def fmt_quality(ip, want_ipqs):
             out.append(f"IPQS 欺诈分 {x['score']}/100({LV_NAME.get(x['level'], '')})"
                        + (",标记:" + "、".join(x["flags"]) if x["flags"] else ",未标记代理/VPN")
                        + (f",连接类型 {x['connection']}" if x.get("connection") else ""))
+    return "\n".join(out)
+
+
+def fmt_egress(r, proxy):
+    if r.get("error"):
+        return f"代理 {mask_line(proxy)}:{r['error']}"
+    mark = {"ok": "✓", "rotate": "⚠", "mixed": "✗", "fail": "?"}.get(r["verdict"], "")
+    out = [f"代理 {mask_line(proxy)}(协议 {r.get('mode', '').upper()})",
+           f"结论:{mark} {r['text']}", f"成功探测 {r['ok']}/{r['total']} 个网站"]
+    if r["ip_count"] > 1:
+        out.append("各出口 IP 被哪些网站看到:")
+        for ip, names in sorted(r["ips"].items(), key=lambda kv: -len(kv[1])):
+            out.append(f"  {ip}:{'、'.join(names)}")
+    for g, gname in egress_check.GROUP_NAME.items():
+        rs = [x for x in r["rows"] if x["group"] == g]
+        out.append(f"{gname}:" + ";".join(
+            f"{x['name']} {'失败(' + x['error'] + ')' if x.get('error') else x['ip'] + (' ' + x['cc'] if x.get('cc') else '') + (' ≠' if x.get('differs') else '')}"
+            for x in rs))
     return "\n".join(out)
 
 
@@ -389,6 +444,12 @@ def call_tool(name, args):
         def timed_out(ip):
             return f"{ip}:查询超时,已中断"
         return "\n\n".join(_run_budget(ips, one, timed_out, max_workers=len(ips))), False
+
+    if name == "check_egress":
+        proxy = str(args.get("proxy") or "").strip()
+        if not proxy:
+            return "缺少参数 proxy", True
+        return fmt_egress(egress_check.check({"proxy": proxy, "mode": args.get("mode")}), proxy), False
 
     if name == "test_speed":
         proxy = str(args.get("proxy") or "").strip()
