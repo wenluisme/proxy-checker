@@ -694,6 +694,62 @@ def _check_targets(payload):
     return f"不允许访问内网地址:{'、'.join(bad)}" if bad else None
 
 
+# ── 团队版开放的 API(同事接进自己的 AI / 程序):远程 MCP + HTTP 接口,凭 API 密钥访问 ──
+API_LIMITS = {"minute": 30, "day": 2000, "heavy_minute": 6}  # heavy = 网站解锁 / 测速 / 出口一致性
+API_HEAVY = {"test_unlock", "test_speed", "check_egress", "unlock", "speed", "egress"}
+_API_RATE = {}
+_API_RATE_LOCK = threading.Lock()
+
+
+def _api_rate_ok(kid, heavy):
+    now = time.time()
+    with _API_RATE_LOCK:
+        d = _API_RATE.setdefault(kid, {"m": [], "h": [], "day": time.strftime("%Y%m%d"), "n": 0})
+        if d["day"] != time.strftime("%Y%m%d"):
+            d.update(day=time.strftime("%Y%m%d"), n=0)
+        d["m"] = [t for t in d["m"] if now - t < 60]
+        d["h"] = [t for t in d["h"] if now - t < 60]
+        if d["n"] >= API_LIMITS["day"]:
+            return "今天的调用次数已用完(%d 次),明天再试" % API_LIMITS["day"]
+        if len(d["m"]) >= API_LIMITS["minute"]:
+            return "调用太频繁:每分钟最多 %d 次" % API_LIMITS["minute"]
+        if heavy and len(d["h"]) >= API_LIMITS["heavy_minute"]:
+            return "网站解锁 / 测速 / 出口一致性比较耗资源,每分钟最多 %d 次" % API_LIMITS["heavy_minute"]
+        d["m"].append(now); d["n"] += 1
+        if heavy:
+            d["h"].append(now)
+    return None
+
+
+def _api_check_args(a):
+    """团队版:代理和目标网址都只允许公网地址。"""
+    for k in ("proxy", "ip"):
+        if a.get(k):
+            bad = _check_targets({"proxy": a[k]})
+            if bad:
+                return bad
+    for p_ in a.get("proxies") or []:
+        bad = _check_targets({"proxy": p_})
+        if bad:
+            return bad
+    return _check_targets({"targets": list(a.get("targets") or []) + list(a.get("urls") or [])
+                           + ([a["url"]] if a.get("url") else [])})
+
+
+def _api_target(a):
+    """记录里写测的是什么(代理只记主机,不记账密)。"""
+    hosts = []
+    for x in [a.get("proxy"), a.get("ip")] + list(a.get("proxies") or []) + list(a.get("ips") or []):
+        if x:
+            try:
+                hosts.append(core.parse_proxy(str(x)).host)
+            except ValueError:
+                hosts.append(str(x)[:40])
+    extra = list(a.get("sites") or []) + list(a.get("urls") or []) + [a.get("site") or "", a.get("url") or ""]
+    return " ".join(hosts[:5]) + ((" → " + ",".join(e for e in extra if e)[:80]) if any(extra) else "")
+
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProxyTester/4.0"
     protocol_version = "HTTP/1.1"
@@ -722,6 +778,120 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, status=200, headers=()):
         self._send(json.dumps(obj, ensure_ascii=False).encode("utf-8"),
                    "application/json; charset=utf-8", status, headers)
+
+    def _api_key(self, qs=None):
+        h = self.headers.get("Authorization") or ""
+        raw = h[7:].strip() if h.lower().startswith("bearer ") else (self.headers.get("X-API-Key") or "").strip()
+        if not raw and qs:
+            raw = (qs.get("key") or [""])[0]
+        return team.api_key_by_raw(raw)
+
+    def _handle_api(self, path, payload, qs):
+        """/mcp(远程 MCP,JSON-RPC)和 /api/v1/*(普通 HTTP 接口)。"""
+        import proxy_mcp
+        key = self._api_key(qs)
+        if not key:
+            if path == "/mcp":
+                self._json({"jsonrpc": "2.0", "id": payload.get("id"), "error": {"code": -32001, "message": "缺少或无效的 API 密钥"}}, 401,
+                           headers=[("WWW-Authenticate", 'Bearer realm="proxy-tester"')])
+            else:
+                self._json({"error": "缺少或无效的 API 密钥:请求头加 Authorization: Bearer <密钥>"}, 401)
+            return
+        if path == "/mcp":
+            mid, method = payload.get("id"), payload.get("method")
+            if mid is None:  # 通知,不用回内容
+                self._send(b"", "application/json", 202)
+                return
+            if method == "initialize":
+                self._json({"jsonrpc": "2.0", "id": mid, "result": {
+                    "protocolVersion": (payload.get("params") or {}).get("protocolVersion") or "2025-03-26",
+                    "capabilities": {"tools": {}}, "serverInfo": dict(proxy_mcp.SERVER_INFO, name="proxy-checker"),
+                    "instructions": ("代理检测:test_proxy 测代理连通性和出口,lookup_ip 查归属地,"
+                                     "check_ip_quality 查欺诈分和地区库,test_unlock 测代理能否打开常用网站,"
+                                     "test_speed 测速,check_egress 查出口一致性。")}})
+                return
+            if method == "tools/list":
+                self._json({"jsonrpc": "2.0", "id": mid, "result": {"tools": proxy_mcp.TOOLS}})
+                return
+            if method == "ping":
+                self._json({"jsonrpc": "2.0", "id": mid, "result": {}})
+                return
+            if method != "tools/call":
+                self._json({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"method not found: {method}"}})
+                return
+            prm = payload.get("params") or {}
+            name, args = prm.get("name"), dict(prm.get("arguments") or {})
+            err = _api_rate_ok(key["id"], name in API_HEAVY) or _api_check_args(args)
+            t0 = time.monotonic()
+            if err:
+                text, is_err = err, True
+            else:
+                try:
+                    text, is_err = proxy_mcp.call_tool(name, args)
+                except Exception as e:
+                    text, is_err = f"执行出错:{e}", True
+            team.log_api_call(key["id"], "mcp:" + str(name), _api_target(args), (time.monotonic() - t0) * 1000, not is_err)
+            self._json({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}], "isError": bool(is_err)}})
+            return
+        # ── /api/v1/* ──
+        ep = path[len("/api/v1/"):]
+        args = dict(payload)
+        err = _api_rate_ok(key["id"], ep in API_HEAVY)
+        if err:
+            self._json({"error": err}, 429)
+            return
+        bad = _api_check_args(args)
+        if bad:
+            self._json({"error": bad}, 400)
+            return
+        t0, ok = time.monotonic(), True
+        try:
+            if ep == "proxy/test":
+                ps = [str(x).strip() for x in (args.get("proxies") or ([args["proxy"]] if args.get("proxy") else [])) if str(x).strip()][:10]
+                if not ps:
+                    raise ValueError("缺少 proxies(数组)或 proxy")
+                tg = [str(t) for t in (args.get("targets") or [])][:3]
+                with ThreadPoolExecutor(max_workers=len(ps)) as ex_:
+                    res = list(ex_.map(lambda x: run_test({"proxy": x, "targets": tg, "timeout": args.get("timeout") or 10}), ps))
+                out = {"results": res}
+            elif ep == "ip/lookup":
+                ips = [str(x).strip() for x in (args.get("ips") or ([args["ip"]] if args.get("ip") else []))][:20]
+                if not ips:
+                    raise ValueError("缺少 ips(数组)或 ip")
+                with ThreadPoolExecutor(max_workers=min(8, len(ips))) as ex_:
+                    out = {"results": list(ex_.map(lambda x: lookup_ip({"ip": x}), ips))}
+            elif ep == "ip/quality":
+                ip = str(args.get("ip") or "").strip()
+                if not ip:
+                    raise ValueError("缺少 ip")
+                out = ip_quality.quality({"ip": ip, "proxy": args.get("proxy")}, geo_fn=lambda x: lookup_ip({"ip": x}))
+            elif ep == "unlock":
+                args.update(_raw=True, _budget=110)
+                out, is_err = proxy_mcp._call_unlock(args)
+                if is_err:
+                    raise ValueError(out)
+            elif ep == "speed":
+                if not args.get("proxy"):
+                    raise ValueError("缺少 proxy")
+                out = ip_quality.speed({"proxy": args["proxy"], "mode": args.get("mode")})
+            elif ep == "egress":
+                if not args.get("proxy"):
+                    raise ValueError("缺少 proxy")
+                out = egress_check.check({"proxy": args["proxy"], "mode": args.get("mode")})
+            elif ep == "sites":
+                out = {"sites": [{"id": s_["id"], "name": s_["name"], "group": s_["group"]} for s_ in unlock_check.site_list()]}
+            else:
+                self._json({"error": "没有这个接口:" + ep}, 404)
+                return
+            self._json(out)
+        except ValueError as e:
+            ok = False
+            self._json({"error": str(e)}, 400)
+        except Exception as e:
+            ok = False
+            self._json({"error": f"执行出错:{e}"}, 500)
+        finally:
+            team.log_api_call(key["id"], "v1:" + ep, _api_target(args), (time.monotonic() - t0) * 1000, ok)
 
     def _token(self):
         for part in (self.headers.get("Cookie") or "").split(";"):
@@ -757,6 +927,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ping":
             _PING["t"] = time.monotonic()
             self._json({"ok": True})
+            return
+        if TEAM["on"] and path == "/mcp":
+            self._json({"error": "这个 MCP 地址只接受 POST(Streamable HTTP,不提供 SSE 推送)"}, 405, headers=[("Allow", "POST")])
+            return
+        if TEAM["on"] and path == "/api/v1/sites":
+            self._handle_api(path, {}, qs)
             return
         if not user:
             self._json({"error": "请先登录", "login": True}, 401)
@@ -803,6 +979,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "请求体不是合法 JSON"}, 400)
             return
 
+        if TEAM["on"] and (path == "/mcp" or path.startswith("/api/v1/")):
+            self._handle_api(path, payload, urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+            return
         if path == "/api/login":
             token, err = team.login(payload.get("username"), payload.get("password"), self._client_ip())
             if err:
@@ -879,6 +1058,18 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True, "relogin": TEAM["on"]}
         if not admin:
             raise PermissionError
+        if path == "/api/admin/apikeys":
+            act = p.get("action")
+            if act == "create":
+                name = str(p.get("name") or "").strip()
+                if not name:
+                    raise ValueError("给密钥起个名字,比如「客服 AI」")
+                return {"ok": True, "key": team.create_api_key(name, user["username"]), "keys": team.list_api_keys()}
+            if act in ("disable", "enable"):
+                team.set_api_key_disabled(p.get("id"), act == "disable")
+            if act == "delete":
+                team.delete_api_key(p.get("id"))
+            return {"keys": team.list_api_keys(), "log": team.list_api_log(100), "limits": API_LIMITS}
         if path == "/api/admin/users/create":
             return {"id": team.create_user(p.get("username"), p.get("password"), bool(p.get("is_admin")))}
         if path == "/api/admin/users/password":
@@ -1286,6 +1477,19 @@ tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
   .nav-in{gap:18px}
   .brand small{display:none}
 }
+.kdlg{position:fixed;inset:0;background:rgba(25,18,40,.38);display:flex;align-items:center;justify-content:center;z-index:80;padding:16px}
+.kdlg-box{background:#fff;border-radius:16px;width:min(560px,100%);padding:24px 26px;box-shadow:0 20px 50px rgba(25,18,40,.25)}
+.kdlg-box h4{margin:0 0 6px;font-size:17px}
+.kdlg-box .kok{color:#1a9b5a;margin-right:4px}
+.kdlg-warn{background:#fff7e6;color:#a8650a;border-radius:8px;padding:9px 12px;font-size:13px;margin:12px 0}
+.kdlg-key{display:flex;align-items:center;gap:10px;background:var(--pl);border:1px solid var(--pl2);border-radius:10px;padding:10px 12px;font-family:Menlo,Consolas,monospace;font-size:13px;word-break:break-all}
+.kdlg-key span{flex:1;user-select:all}
+.kdlg-sm{font-size:12px;color:var(--ink3);margin-top:8px;line-height:1.6}
+.kdlg-msg{font-size:13px;color:var(--ink2);line-height:1.7;margin-top:10px}
+.kdlg-foot{display:flex;justify-content:flex-end;gap:10px;margin-top:18px}
+.btn.red{background:#e5484d;color:#fff}
+.mtable tr.koff td{color:var(--ink3)}
+.link.kdel{color:#e5484d;margin-left:14px}
 </style>
 </head>
 <body>
@@ -2375,7 +2579,93 @@ function adminPanel() {
           loadUsers();
         });
     }));
+  if (ME.team) wrap.appendChild(apiKeyBox());
   return wrap;
+}
+/* 管理 · API 密钥:同事把测试台接进自己的 AI / 程序 */
+function apiKeyBox() {
+  var box = el("div");
+  box.appendChild(el("h3", null, "API 密钥(接进 AI / 程序)"));
+  var base = location.origin;
+  box.appendChild(el("div", "msg", "给同事生成密钥后,AI 工具里添加 MCP 地址 " + base + "/mcp,请求头 Authorization: Bearer <密钥>;"
+    + "写程序用 " + base + "/api/v1/...(接口说明见 README)。"));
+  var newKey = el("div"); box.appendChild(newKey);
+  var list = el("div"); box.appendChild(list);
+  function kdlg(build) {
+    var m = el("div", "kdlg"), bx = el("div", "kdlg-box"); m.appendChild(bx);
+    function close() { m.remove(); }
+    build(bx, close); document.body.appendChild(m); return close;
+  }
+  function guide(key) {
+    return "代理检测接口密钥(请自己保存好,不要公开):\n" + key +
+      "\n\nMCP 地址:" + base + "/mcp\n请求头:Authorization: Bearer " + key +
+      "\n\nClaude Code 里运行一次即可接入:\nclaude mcp add --transport http proxy-checker " + base +
+      "/mcp --header \"Authorization: Bearer " + key + "\"";
+  }
+  box.appendChild(formRow([{ name: "name", ph: "密钥名称,比如:客服 AI、Nico" }], "生成密钥", function (v, msg) {
+    return api("/api/admin/apikeys", { action: "create", name: v.name }).then(function (r) {
+      draw(r);
+      kdlg(function (bx, close) {
+        var h = el("h4"); h.appendChild(el("span", "kok", "✓")); h.appendChild(document.createTextNode("已给「" + v.name + "」生成密钥")); bx.appendChild(h);
+        bx.appendChild(el("div", "kdlg-warn", "完整密钥只显示这一次,关掉窗口后就看不到了。请先复制发给对方。"));
+        var kr = el("div", "kdlg-key"); kr.appendChild(el("span", null, r.key));
+        var cb = el("button", "btn sec sm", "复制"); cb.type = "button"; cb.addEventListener("click", function () { copyText(r.key, cb, "复制"); });
+        kr.appendChild(cb); bx.appendChild(kr);
+        bx.appendChild(el("div", "kdlg-sm", "也可以点「复制接入说明」:密钥 + MCP 地址 + Claude Code 接入命令一起复制,直接粘贴到钉钉。"));
+        var f = el("div", "kdlg-foot");
+        var gb = el("button", "btn sec sm", "复制接入说明"); gb.type = "button"; gb.addEventListener("click", function () { copyText(guide(r.key), gb, "复制接入说明"); });
+        var ok = el("button", "btn pri sm", "我已复制,关闭"); ok.type = "button"; ok.addEventListener("click", close);
+        f.appendChild(gb); f.appendChild(ok); bx.appendChild(f);
+      });
+    });
+  }));
+  function draw(r) {
+    list.textContent = "";
+    var t = el("table", "mtable"), hd = el("tr");
+    ["名称", "开头", "创建", "最近使用", "调用次数", ""].forEach(function (x) { hd.appendChild(el("th", null, x)); });
+    t.appendChild(hd);
+    (r.keys || []).forEach(function (k) {
+      var tr = el("tr", k.disabled ? "koff" : null);
+      [k.name + (k.disabled ? "(已停用)" : ""), k.prefix + "…", (k.created_at || "").slice(0, 16) + " · " + (k.created_by || ""), (k.last_used || "—").slice(0, 16), String(k.calls)]
+        .forEach(function (x) { tr.appendChild(el("td", null, x)); });
+      var td = el("td");
+      td.appendChild(linkBtn(k.disabled ? "启用" : "停用", function () {
+        api("/api/admin/apikeys", { action: k.disabled ? "enable" : "disable", id: k.id }).then(draw);
+      }));
+      var del = linkBtn("删除", function () {
+        var nm = k.name + (k.disabled ? "(已停用)" : "");
+        kdlg(function (bx, close) {
+          bx.appendChild(el("h4", null, "删除「" + nm + "」这把密钥?"));
+          var m1 = el("div", "kdlg-msg", "删除后这把密钥立刻不能用,也不能恢复。它以前的调用记录会保留。");
+          m1.appendChild(el("br")); m1.appendChild(document.createTextNode("只想暂时不让用,点「停用」就行,之后还能再启用。")); bx.appendChild(m1);
+          var f = el("div", "kdlg-foot");
+          var cn = el("button", "btn sec sm", "取消"); cn.type = "button"; cn.addEventListener("click", close);
+          var dl = el("button", "btn red sm", "删除"); dl.type = "button";
+          dl.addEventListener("click", function () { dl.disabled = true; api("/api/admin/apikeys", { action: "delete", id: k.id }).then(function (x) { close(); draw(x); }, function (e) { dl.disabled = false; alert((e && e.message) || e); }); });
+          f.appendChild(cn); f.appendChild(dl); bx.appendChild(f);
+        });
+      });
+      del.classList.add("kdel"); td.appendChild(del);
+      tr.appendChild(td); t.appendChild(tr);
+    });
+    if (!(r.keys || []).length) list.appendChild(el("div", "msg", "还没有密钥"));
+    else list.appendChild(t);
+    if ((r.log || []).length) {
+      list.appendChild(el("h3", null, "最近调用"));
+      var lt = el("table", "mtable"), lh = el("tr");
+      ["时间", "密钥", "接口", "测了什么", "耗时", "结果"].forEach(function (x) { lh.appendChild(el("th", null, x)); });
+      lt.appendChild(lh);
+      r.log.slice(0, 50).forEach(function (g) {
+        var tr = el("tr");
+        [(g.at || "").slice(5, 16), g.name || "", g.endpoint, g.target || "", (g.ms / 1000).toFixed(1) + "s", g.ok ? "成功" : "失败"]
+          .forEach(function (x) { tr.appendChild(el("td", null, x)); });
+        lt.appendChild(tr);
+      });
+      list.appendChild(lt);
+    }
+  }
+  api("/api/admin/apikeys", {}).then(draw, function () {});
+  return box;
 }
 $("btn-admin").addEventListener("click", function () { openModal("管理", adminPanel()); });
 

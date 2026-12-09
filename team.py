@@ -46,6 +46,12 @@ create table if not exists history(
   title text not null, summary text not null, data text not null);
 create index if not exists history_user on history(user_id, id desc);
 create table if not exists settings(key text primary key, value text not null);
+create table if not exists api_keys(
+  id integer primary key, name text not null, key_hash text unique not null, prefix text not null,
+  created_by text, created_at text, disabled integer not null default 0, last_used text, calls integer not null default 0);
+create table if not exists api_log(
+  id integer primary key, key_id integer, at text, endpoint text, target text, ms integer, ok integer);
+create index if not exists api_log_at on api_log(at);
 """
 
 
@@ -275,6 +281,61 @@ def set_setting(key, value):
 
 
 # ──────────────────────────── 命令行 ────────────────────────────
+
+# ──────────────────────────── API 密钥(给同事接进自己的 AI / 程序) ────────────────────────────
+
+def create_api_key(name, created_by):
+    raw = "pt_" + secrets.token_hex(20)
+    ex("insert into api_keys(name, key_hash, prefix, created_by, created_at) values(?,?,?,?,?)",
+       (name.strip()[:60] or "未命名", hashlib.sha256(raw.encode()).hexdigest(), raw[:10], created_by,
+        time.strftime("%Y-%m-%d %H:%M:%S")))
+    return raw
+
+
+def api_key_by_raw(raw):
+    raw = (raw or "").strip()
+    if not raw.startswith("pt_"):
+        return None
+    r = q("select * from api_keys where key_hash=? and disabled=0", (hashlib.sha256(raw.encode()).hexdigest(),), one=True)
+    return dict(r) if r else None
+
+
+def list_api_keys():
+    return [dict(r) for r in q("select id, name, prefix, created_by, created_at, disabled, last_used, calls from api_keys order by id desc")]
+
+
+def set_api_key_disabled(kid, disabled):
+    ex("update api_keys set disabled=? where id=?", (1 if disabled else 0, int(kid)))
+
+
+def delete_api_key(kid):
+    """删掉密钥(立刻失效);调用记录保留,改挂到一个专用负数编号上,显示「已删除:原名」。"""
+    r = q("select name from api_keys where id=?", (int(kid),), one=True)
+    if r:
+        seq = int(get_setting("deleted_key_seq") or 0) + 1  # 编号不复用:新密钥可能拿到同样的 id
+        set_setting("deleted_key_seq", seq)
+        set_setting("deleted_key_" + str(seq), r["name"])
+        ex("update api_log set key_id=? where key_id=?", (-seq, int(kid)))
+        ex("delete from api_keys where id=?", (int(kid),))
+
+
+def log_api_call(key_id, endpoint, target, ms, ok):
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    ex("insert into api_log(key_id, at, endpoint, target, ms, ok) values(?,?,?,?,?,?)",
+       (key_id, now, endpoint, (target or "")[:200], int(ms), 1 if ok else 0))
+    ex("update api_keys set last_used=?, calls=calls+1 where id=?", (now, key_id))
+    ex("delete from api_log where at < ?", (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 90 * 86400)),))
+
+
+def list_api_log(limit=200):
+    rows = [dict(r) for r in q("select l.key_id, l.at, l.endpoint, l.target, l.ms, l.ok, k.name from api_log l "
+                               "left join api_keys k on k.id=l.key_id order by l.id desc limit ?", (int(limit),))]
+    for r in rows:
+        if not r.get("name") and r.get("key_id") is not None:  # 密钥已删除:显示原名
+            old = get_setting("deleted_key_" + str(abs(r["key_id"])))
+            r["name"] = "已删除:" + (old or "未知")
+    return rows
+
 
 def _cli(argv):
     import getpass

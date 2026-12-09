@@ -533,7 +533,7 @@ def _call_unlock(args):
             f = _UL_POOL.submit(job, site)
             _UL_CACHE[(proxy, site[0])] = {"pending": f}
             futs[site[0]] = f
-    deadline = t0 + CALL_BUDGET
+    deadline = t0 + float(args.get("_budget") or CALL_BUDGET)
     results, unfinished = {}, []
     for site in sites:
         f = futs.get(site[0])
@@ -554,6 +554,11 @@ def _call_unlock(args):
         prep = prep_f.result(timeout=max(0.1, deadline - time.monotonic()))
     except FuturesTimeout:
         prep = {"ok": False, "error": "获取出口 IP 超时"}
+    if args.get("_raw"):  # HTTP 接口要结构化结果
+        return {"proxy": mask_line(proxy), "exit": prep.get("exit"), "modes": prep.get("modes"),
+                "proxy_error": None if prep.get("ok") else prep.get("error"),
+                "sites": [dict(results[sid], site=sid, name=name, group=g) for sid, g, name, _ in sites],
+                "unfinished": unfinished, "unknown": unknown, "seconds": round(time.monotonic() - t0, 1)}, False
     if not prep.get("ok") and all(results[s[0]]["status"] in ("fail", "pend") for s in sites):
         return f"代理 {mask_line(proxy)}\n代理连不上:{prep.get('error', '')}", False
     e = prep.get("exit") or {}

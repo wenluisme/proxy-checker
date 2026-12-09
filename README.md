@@ -8,7 +8,7 @@ A proxy checking tool written with the Python standard library only — no third
 - **Speed test**: latency (5 requests over one reused connection: median, min, max, jitter) and download bandwidth through the proxy to `speed.cloudflare.com`, in about 10 seconds. Runs automatically after each successful check.
 - **Site unlock test**: opens common websites through the proxy (AI tools, social media, search, payments, e-commerce, streaming, etc.) and reports whether each one loads, is region-restricted, or triggers a human-verification challenge, with a plain-language reason and suggestion when it fails.
 - **Web UI**: local mode needs no login; team mode (`--server`) adds user accounts, shared custom sites, and per-user test history.
-- **MCP server**: `proxy_mcp.py` exposes six tools — `test_proxy`, `lookup_ip`, `test_unlock`, `check_ip_quality`, `test_speed` and `check_egress` — for AI assistants such as Claude.
+- **MCP server**: `proxy_mcp.py` exposes six tools — `test_proxy`, `lookup_ip`, `test_unlock`, `check_ip_quality`, `test_speed` and `check_egress` — for AI assistants such as Claude. In team mode the same tools are also served remotely at `/mcp`, alongside a JSON HTTP API, both protected by API keys.
 
 > The web UI and result messages are currently in Chinese.
 
@@ -40,6 +40,38 @@ python3 proxy_web.py --server --host 127.0.0.1 --port 7799
 ```
 
 Run it behind an HTTPS reverse proxy (Caddy / Nginx). Team mode refuses to test private/internal network addresses.
+
+### API keys, remote MCP and HTTP API
+
+In team mode an admin can create API keys under **管理 → API 密钥** (Admin → API keys). The full key (`pt_` + 40 hex characters) is shown once in a dialog with copy buttons; only its hash is stored. Keys can be disabled, re-enabled or deleted, and every call is logged (endpoint, target host, duration, success). Calls made with a deleted key stay in the log.
+
+Send the key as `Authorization: Bearer <key>`.
+
+**Remote MCP** — `POST /mcp` (Streamable HTTP) exposes the same six tools as `proxy_mcp.py`:
+
+```bash
+claude mcp add --transport http proxy-checker https://YOUR_HOST/mcp --header "Authorization: Bearer pt_..."
+```
+
+**HTTP API** — JSON in, JSON out:
+
+| Endpoint | Body |
+| --- | --- |
+| `POST /api/v1/proxy/test` | `{"proxies": [...], "targets": [...], "timeout": 10}` (max 10 proxies, 3 targets) |
+| `POST /api/v1/ip/lookup` | `{"ips": [...]}` (max 20) |
+| `POST /api/v1/ip/quality` | `{"ip": "1.2.3.4", "proxy": "..."}` (`proxy` optional, needed for the overall score) |
+| `POST /api/v1/unlock` | `{"proxy": "...", "sites": [...]}` (`sites` optional, ids from `/api/v1/sites`) |
+| `POST /api/v1/speed` | `{"proxy": "..."}` |
+| `POST /api/v1/egress` | `{"proxy": "..."}` |
+| `GET /api/v1/sites` | — |
+
+```bash
+curl -X POST https://YOUR_HOST/api/v1/ip/lookup \
+  -H "Authorization: Bearer pt_..." -H "Content-Type: application/json" \
+  -d '{"ips": ["1.1.1.1"]}'
+```
+
+Rate limits per key: 30 calls/minute, 2,000 calls/day, and 6 calls/minute for the slow endpoints (unlock, speed, egress). Like the web UI, the API refuses private/internal addresses.
 
 ## Custom site list
 
