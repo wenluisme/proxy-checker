@@ -66,7 +66,7 @@ def _cput(key, val):
             _CACHE.popitem(last=False)
 
 
-def _http_get(url, timeout, headers=None):
+def _http_get(url, timeout, headers=None, ok_status=()):
     core._PROXY_HOSTS.add(urllib.parse.urlsplit(url).hostname)  # 本机开着小火箭时直连
     req = urllib.request.Request(url, headers=dict({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"},
                                                    **(headers or {})))
@@ -76,6 +76,10 @@ def _http_get(url, timeout, headers=None):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code in ok_status:  # 这类状态码也带着 JSON 说明,照样读出来
+                return e.read().decode("utf-8", "replace")
+            raise
         except http.client.IncompleteRead as e:
             if last:
                 return e.partial.decode("utf-8", "replace")
@@ -520,12 +524,46 @@ def _onems_note(n):
         return t.split("{")[0].strip()
 
 
-def onems(ip, timeout=40):
-    """ipqs.1ms.dog 的 JSON 接口(免 key;新查询每分钟限 20 次,命中它的缓存不限)。"""
-    j = json.loads(_http_get("https://ipqs.1ms.dog/api/check?format=json&ip=" + urllib.parse.quote(ip), timeout,
-                             {"Accept": "application/json"}))
+_ONEMS_ERR = {"rate": "查询太频繁,被限流了,稍后再试",
+              "turnstile": "这个网站现在只让「查自己的 IP」,查别的 IP 要真人验证;只给 IP、没给代理时查不了",
+              "no_token": "这个网站现在只让「查自己的 IP」;只给 IP、没给代理时查不了",
+              "bad_token": "这个网站现在只让「查自己的 IP」;只给 IP、没给代理时查不了"}
+
+
+def _onems_via_proxy(proxy, ip, timeout):
+    """经客户代理打开 /api/check(不带 ip):网站把它当成「查访问者自己的 IP」,不需要真人验证。"""
+    import proxy_test as core
+    import unlock_check
+    px = core.parse_proxy(proxy)
+    last = None
+    for mode in ("http", "socks5"):
+        try:
+            r = unlock_check.fetch(px, mode, "https://ipqs.1ms.dog/api/check?format=json", timeout, follow=2,
+                                   headers={"Accept": "application/json"})
+        except Exception as e:
+            last = e
+            continue
+        try:
+            j = json.loads(r.text)
+        except ValueError:
+            last = RuntimeError(f"返回的不是 JSON(HTTP {r.status})")
+            continue
+        if j.get("ip") and j["ip"] != ip:
+            raise RuntimeError(f"代理这次的出口变成了 {j['ip']},和要查的 {ip} 不一样(轮换代理),点重测再试")
+        return j
+    raise RuntimeError("经代理查询失败:" + _errtext(last))
+
+
+def onems(ip, timeout=40, proxy=None):
+    """ipqs.1ms.dog 的 JSON 接口(免 key;新查询每分钟限 20 次,命中它的缓存不限)。
+    2026-12 起它查「别人的 IP」要 Cloudflare 真人验证,查「自己的 IP」免验证:有代理时经代理去查。"""
+    if proxy:
+        j = _onems_via_proxy(proxy, ip, min(timeout, 30))
+    else:
+        j = json.loads(_http_get("https://ipqs.1ms.dog/api/check?format=json&ip=" + urllib.parse.quote(ip), timeout,
+                                 {"Accept": "application/json"}, ok_status=(401, 403, 429)))
     if j.get("error"):
-        raise RuntimeError({"rate": "查询太频繁,被限流了,稍后再试"}.get(j["error"], j["error"]))
+        raise RuntimeError(_ONEMS_ERR.get(j["error"], j["error"]))
     sm = j.get("summary") or {}
     listed = [b.get("name") or b.get("id") for b in (j.get("dnsbl") or []) if b.get("listed")]
     uses = []
@@ -554,7 +592,7 @@ def quality(payload, geo_fn=None):
     hit = _cget(("q", ip), 6 * 3600)
     if hit is None:
         jobs = {"scam": _POOL.submit(scamalytics, ip), "i2l": _POOL.submit(ip2location, ip),
-                "onems": _POOL.submit(onems, ip)}
+                "onems": _POOL.submit(onems, ip, 40, str(payload.get("proxy") or "").strip() or None)}
         hit = {"ip": ip}
         for k, f in jobs.items():
             try:

@@ -179,16 +179,16 @@ def _quality_cfg():
 
 def fmt_quality(ip, want_ipqs):
     import re as _re
-    shown = ip
+    shown, proxy = ip, None
     if not _re.fullmatch(r"[0-9.]+|[0-9a-fA-F:]+", ip):  # 传的是代理:先测出口
         r = proxy_web.run_test({"proxy": ip, "timeout": 10})
         ex = (r.get("exit") or {}).get("ip")
         if not ex:
             return f"代理 {mask_line(ip)}:没连通,拿不到出口 IP({r.get('verdict_text', '')})"
-        shown, ip = f"代理 {mask_line(ip)} 的出口 IP {ex}", ex
+        shown, proxy, ip = f"代理 {mask_line(ip)} 的出口 IP {ex}", ip, ex
     geo = proxy_web.lookup_ip({"ip": ip})
     try:
-        q = ip_quality.quality({"ip": ip, "geo": geo})
+        q = ip_quality.quality({"ip": ip, "geo": geo, "proxy": proxy})
     except ValueError as e:
         return f"{shown}:{e}"
     out = [shown]

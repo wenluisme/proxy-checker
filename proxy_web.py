@@ -1549,7 +1549,7 @@ function xqNext(which) {
 function runQuality(row) {
   var ip = qIp(row); if (!ip) return Promise.resolve();
   row.q = "pending"; renderConn();
-  return api("/api/quality", { ip: ip })  /* 服务器同时查归属地、欺诈分、各家地区库 */
+  return api("/api/quality", { ip: ip, proxy: row.input })  /* 综合评分要经代理查; 服务器同时查归属地、欺诈分、各家地区库 */
     .catch(function (e) { return { error: (e && e.message) || String(e) }; })
     .then(function (q) {
       if (q && q.geo && !q.geo.error) row.geo = q.geo;
