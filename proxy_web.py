@@ -1789,9 +1789,37 @@ function skel(t, n) { for (var i = 0; i < n; i++) { var s = el("div", "cskel"); 
 function actBtn(text, fn) { var b = el("button", "cbtn", text); b.type = "button"; b.addEventListener("click", fn); return b; }
 function linkBtn(text, fn) { var b = el("button", "link", text); b.type = "button"; b.addEventListener("click", fn); return b; }
 
+function onemsRows(rows, row, om, t) {
+  /* 综合评分 + 用途(Scamalytics 失败时也单独显示) */
+  var omOk = om && !om.error && om.score !== undefined && om.score !== null;
+  if (omOk) {
+    var gcls = { A: "ok", B: "ok", C: "warn", D: "bad", E: "bad", F: "bad" }[om.grade] || "grey";
+    var ob = el("span", "ctags");
+    ob.appendChild(ctag(gcls, om.grade + " 级 · " + om.score, "汇总十几个 IP 情报源和 9 个 DNS 黑名单的评分,满分 100,越高越干净(来自 ipqs.1ms.dog)"));
+    if (om.native === true) ob.appendChild(ctag("ok", "原生 IP", "注册地和实际位置一致(" + (om.reg_cc || "") + ")"));
+    else if (om.native === false) ob.appendChild(ctag("warn", "广播 IP", "注册地 " + (om.reg_cc || "?") + ",实际在 " + (om.cc || "?")));
+    var ol = el("a", "link", "详情"); ol.href = om.link; ol.target = "_blank"; ol.rel = "noopener"; ob.appendChild(ol);
+    crow(rows, "综合评分", ob);
+    var uses = om.uses || [], badU = uses.filter(function (u) { return u.lv === "bad"; }), warnU = uses.filter(function (u) { return u.lv === "warn"; });
+    var tip = uses.map(function (u) { return (u.lv === "good" ? "✓ " : u.lv === "bad" ? "✗ " : "? ") + u.name + ":" + (u.why || u.lv_text); }).join("\n");
+    var ut = badU.map(function (u) { return ctag("bad", "不适合" + u.name, u.why); });
+    if (warnU.length) ut.push(ctag("warn", warnU.length === 1 ? "需注意" + warnU[0].name : warnU.length + " 项需注意", warnU.map(function (u) { return u.name + ":" + u.why; }).join("\n")));
+    if (!ut.length && uses.length) ut.push(ctag("ok", "都适合"));
+    if (ut.length) crow(rows, "用途", tagsBox(ut)).title = tip;
+    if (om.grade && "CDEF".indexOf(om.grade) >= 0) t.classList.add("hot");
+  } else if (om && om.error) {
+    var oe = el("span", "ctags"); oe.appendChild(el("span", "fail-t", om.error));
+    if (qIp(row)) oe.appendChild(linkBtn("重查", function () { runQuality(row).then(saveHistory); }));
+    crow(rows, "综合评分", oe);
+  }
+}
 function fraudTile(row) {
   var q = row.q, sc = (q && q.scam) || {}, x = row.x || {};
-  if (sc.error) { var te = tile("欺诈分", "Scamalytics", false); te.appendChild(hero("—", "/ 100")); te.appendChild(el("div", "cnote fail-t", sc.error)); return te; }
+  if (sc.error) {
+    var te = tile("欺诈分", "Scamalytics", false); te.appendChild(hero("—", "/ 100")); te.appendChild(el("div", "cnote fail-t", sc.error));
+    if (q && q.onems) { var r0 = el("div", "crows"); te.appendChild(r0); onemsRows(r0, row, q.onems, te); }
+    return te;
+  }
   var bl = sc.blacklists || [], hot = sc.level !== "low" || bl.length > 0;
   var hm = "Scamalytics";
   if (sc.url) { hm = el("a", "cmeta clink", "Scamalytics ↗"); hm.href = sc.url; hm.target = "_blank"; hm.rel = "noopener"; hm.title = "在 Scamalytics 打开这个 IP"; }
@@ -1810,22 +1838,7 @@ function fraudTile(row) {
   if (sc.datacenter === "Yes") flags.push(ctag("warn", "机房"));
   if (sc.residential_proxy) flags.push(ctag("warn", "代理网络", "Scamalytics 见过这个 IP 在代理网络里被使用" + (sc.rp_last_seen ? ",最近 " + sc.rp_last_seen : "")));
   crow(rows, "代理识别", flags.length ? tagsBox(flags) : ctag("ok", "未识别"));
-  if (omOk) {
-    var gcls = { A: "ok", B: "ok", C: "warn", D: "bad", E: "bad", F: "bad" }[om.grade] || "grey";
-    var ob = el("span", "ctags");
-    ob.appendChild(ctag(gcls, om.grade + " 级 · " + om.score, "汇总十几个 IP 情报源和 9 个 DNS 黑名单的评分,满分 100,越高越干净(来自 ipqs.1ms.dog)"));
-    if (om.native === true) ob.appendChild(ctag("ok", "原生 IP", "注册地和实际位置一致(" + (om.reg_cc || "") + ")"));
-    else if (om.native === false) ob.appendChild(ctag("warn", "广播 IP", "注册地 " + (om.reg_cc || "?") + ",实际在 " + (om.cc || "?")));
-    var ol = el("a", "link", "详情"); ol.href = om.link; ol.target = "_blank"; ol.rel = "noopener"; ob.appendChild(ol);
-    crow(rows, "综合评分", ob);
-    var uses = om.uses || [], badU = uses.filter(function (u) { return u.lv === "bad"; }), warnU = uses.filter(function (u) { return u.lv === "warn"; });
-    var tip = uses.map(function (u) { return (u.lv === "good" ? "✓ " : u.lv === "bad" ? "✗ " : "? ") + u.name + ":" + (u.why || u.lv_text); }).join("\n");
-    var ut = badU.map(function (u) { return ctag("bad", "不适合" + u.name, u.why); });
-    if (warnU.length) ut.push(ctag("warn", warnU.length === 1 ? "需注意" + warnU[0].name : warnU.length + " 项需注意", warnU.map(function (u) { return u.name + ":" + u.why; }).join("\n")));
-    if (!ut.length && uses.length) ut.push(ctag("ok", "都适合"));
-    if (ut.length) crow(rows, "用途", tagsBox(ut)).title = tip;
-    if (om.grade && "CDEF".indexOf(om.grade) >= 0) t.classList.add("hot");
-  } else if (om && om.error) crow(rows, "综合评分", el("span", "fail-t", om.error));
+  onemsRows(rows, row, om, t);
   if (ME.ipqs || x.ipqs) {
     var xi = x.ipqs, v;
     if (!xi) v = linkBtn("查 IPQS", function () { runExtra(row, "ipqs"); });
@@ -2432,6 +2445,9 @@ function restoreHistory(h) {
   $("opt-targets").value = d.targets || "";
   if (d.v === 2) {
     CONN = (d.conn || []).map(function (r) { return { input: r.input, data: r.data, geo: r.geo, q: r.q || null, x: r.x || {}, open: false }; });
+    /* 旧记录里综合评分是报错:有出口 IP 的经代理重查一次,并更新这条记录 */
+    var reQ = CONN.filter(function (r) { return r.q && r.q.onems && r.q.onems.error && qIp(r); });
+    if (reQ.length) Promise.all(reQ.map(runQuality)).then(saveHistory);
   } else {
     /* 旧版记录:连通性和归属地分开存的 */
     var ips = {}; (d.ip || []).forEach(function (g) { if (g && g.ip) ips[g.ip] = g; });
