@@ -88,4 +88,4 @@ IP quality data comes from third-party services (Scamalytics public IP pages, ip
 
 ## License
 
-MIT
+MIT. The embedded HK Grotesk font is licensed under the SIL Open Font License 1.1.
