@@ -37,6 +37,7 @@ import team
 import unlock_check
 import ip_quality
 import egress_check
+import isp_audit
 
 unlock_check.EXTRA_SITES = team.custom_sites
 
@@ -696,7 +697,7 @@ def _check_targets(payload):
 
 # ── 团队版开放的 API(同事接进自己的 AI / 程序):远程 MCP + HTTP 接口,凭 API 密钥访问 ──
 API_LIMITS = {"minute": 30, "day": 2000, "heavy_minute": 6}  # heavy = 网站解锁 / 测速 / 出口一致性
-API_HEAVY = {"test_unlock", "test_speed", "check_egress", "unlock", "speed", "egress"}
+API_HEAVY = {"test_unlock", "test_speed", "check_egress", "check_native_udp", "unlock", "speed", "egress", "isp"}
 _API_RATE = {}
 _API_RATE_LOCK = threading.Lock()
 
@@ -808,7 +809,7 @@ class Handler(BaseHTTPRequestHandler):
                     "capabilities": {"tools": {}}, "serverInfo": dict(proxy_mcp.SERVER_INFO, name="proxy-checker"),
                     "instructions": ("代理检测:test_proxy 测代理连通性和出口,lookup_ip 查归属地,"
                                      "check_ip_quality 查欺诈分和地区库,test_unlock 测代理能否打开常用网站,"
-                                     "test_speed 测速,check_egress 查出口一致性。")}})
+                                     "test_speed 测速,check_egress 查出口一致性,check_native_udp 判断原生/广播 IP 并实测 SOCKS5 UDP。")}})
                 return
             if method == "tools/list":
                 self._json({"jsonrpc": "2.0", "id": mid, "result": {"tools": proxy_mcp.TOOLS}})
@@ -878,6 +879,10 @@ class Handler(BaseHTTPRequestHandler):
                 if not args.get("proxy"):
                     raise ValueError("缺少 proxy")
                 out = egress_check.check({"proxy": args["proxy"], "mode": args.get("mode")})
+            elif ep == "isp":
+                if not args.get("proxy") and not args.get("ip"):
+                    raise ValueError("缺少 proxy 或 ip")
+                out = isp_audit.audit({k: args.get(k) for k in ("proxy", "ip", "cc", "udp") if args.get(k) is not None})
             elif ep == "sites":
                 out = {"sites": [{"id": s_["id"], "name": s_["name"], "group": s_["group"]} for s_ in unlock_check.site_list()]}
             else:
@@ -1032,6 +1037,8 @@ class Handler(BaseHTTPRequestHandler):
             return ip_quality.speed(p)
         if path == "/api/egress":
             return egress_check.check(p)
+        if path == "/api/isp":
+            return isp_audit.audit(p)
         if path == "/api/unlock/prepare":
             return unlock_check.prepare(p)
         if path == "/api/unlock/site":
@@ -1726,7 +1733,7 @@ function qText(q) {
 }
 function qBtn(text, onClick) { var b = el("button", "link", text); b.type = "button"; b.addEventListener("click", onClick); return b; }
 /* 测速会占代理带宽:排队执行,换一批代理时旧的排队作废 */
-var XQ = { speed: { limit: 2, run: 0, list: [] }, ipqs: { limit: 2, run: 0, list: [] }, egress: { limit: 2, run: 0, list: [] } };
+var XQ = { speed: { limit: 2, run: 0, list: [] }, ipqs: { limit: 2, run: 0, list: [] }, egress: { limit: 2, run: 0, list: [] }, isp: { limit: 3, run: 0, list: [] } };
 var RUN_GEN = 0;
 function runExtra(row, which) {
   var ip = qIp(row); if (!ip) return;
@@ -1744,6 +1751,7 @@ function xqNext(which) {
       q.run++; row.x[which] = "pending"; renderConn();
       var req = which === "speed" ? api("/api/speed", { proxy: row.input })
               : which === "egress" ? api("/api/egress", { proxy: row.input })
+              : which === "isp" ? api("/api/isp", { proxy: row.input, ip: qIp(row), cc: (row.geo || {}).country || "" })
                                   : api("/api/quality/extra", { ip: qIp(row), which: which });
       req.catch(function (e) { return { error: (e && e.message) || String(e) }; })
          .then(function (r) { row.x[which] = r; q.run--; renderConn(); saveHistory(); xqNext(which); });
@@ -1936,7 +1944,38 @@ function connCard(row) {
   tiles.appendChild(fraudTile(row)); tiles.appendChild(geoTile(row)); tiles.appendChild(speedTile(row));
   card.appendChild(tiles);
   card.appendChild(egressStrip(row));
+  card.appendChild(ispStrip(row));
   return card;
+}
+
+/* 原生 / 广播判定 + SOCKS5 UDP(思路来自开源 native-isp-proxy-verifier) */
+function ispStrip(row) {
+  var b = el("div", "segbar egbar"), e = (row.x || {}).isp;
+  b.appendChild(el("b", "segname", "原生判定"));
+  b.title = "查网段在 RIR(APNIC/ARIN/RIPE…)的登记国家、实际宣告的 BGP ASN、反向解析,判断是原生 IP 还是广播 IP;并真测一次 SOCKS5 UDP 转发";
+  if (!e) { b.appendChild(el("span", "sub", "未检测")); var go = linkBtn("检测", function () { runExtra(row, "isp"); }); go.classList.add("segt"); b.appendChild(go); return b; }
+  if (e === "queued" || e === "pending") { b.appendChild(el("span", "busy-dot sub", e === "pending" ? "正在查网段登记和 UDP" : "等待中")); return b; }
+  if (e.error && !e.reg) {
+    var f = el("span", "fail-t", e.error); b.appendChild(f);
+    var rt = linkBtn("重测", function () { runExtra(row, "isp"); }); rt.classList.add("segt"); b.appendChild(rt); return b;
+  }
+  var r = e.reg || {};
+  if (r.error) { var f2 = el("span", "fail-t", r.error); b.appendChild(f2); }
+  else {
+    var cls = { native: "ok", suspect: "warn", broadcast: "warn", hosting: "bad" }[r.verdict] || "grey";
+    var v = el("span", "egv " + cls, r.text || ""); b.appendChild(v);
+    var rd = r.rdap || {}, bg = r.bgp || {};
+    var det = [rd.rir ? "登记 " + rd.rir + (rd.cc ? " · " + rd.cc : "") : "", rd.org || rd.netname || "",
+               bg.asn ? "宣告 AS" + bg.asn + (bg.holder ? " " + bg.holder : "") : ""].filter(Boolean).join(" · ");
+    var ds = el("span", "egips", det); ds.title = [(rd.cidr ? "网段 " + rd.cidr : ""), (bg.prefix ? "BGP 前缀 " + bg.prefix : "")].concat(r.notes || []).filter(Boolean).join("\n"); b.appendChild(ds);
+  }
+  var u = e.udp;
+  if (u) {
+    var ucls = u.status === "ok" ? "ok-t" : (u.status === "rejected" ? "fail-t" : "sub");
+    var us = el("span", ucls, "UDP:" + (u.status === "ok" ? "支持" + (u.port || u.rtt_ms ? "(" + [u.port ? u.port + " 端口" : "", u.rtt_ms ? u.rtt_ms + " ms" : ""].filter(Boolean).join(" · ") + ")" : "") : u.status === "rejected" ? "不支持" : "未测成")); us.title = u.text || ""; b.appendChild(us);
+  }
+  var re = linkBtn("重测", function () { runExtra(row, "isp"); }); re.classList.add("segt"); b.appendChild(re);
+  return b;
 }
 
 /* 出口一致性(思路来自开源 egresslens):各网站看到的出口 IP / 国家是否一致 */
@@ -2019,7 +2058,7 @@ function renderConn() {
 }
 
 function runConn(lines) {
-  RUN_GEN++; XQ.speed.list = []; XQ.ipqs.list = []; XQ.egress.list = [];
+  RUN_GEN++; XQ.speed.list = []; XQ.ipqs.list = []; XQ.egress.list = []; XQ.isp.list = [];
   CONN = lines.map(function (l) { return { input: l, data: null, geo: null, q: null, x: {}, open: false }; });
   renderConn();
   return pool(CONN, 4, function (row) {
@@ -2031,7 +2070,7 @@ function runConn(lines) {
         row.data = d; renderConn();
         if (d.exit && d.exit.ip) {
           /* 连通了:测速自动排队开始,IP 质量(含归属地)同时查 */
-          runExtra(row, "speed"); runExtra(row, "egress");
+          runExtra(row, "speed"); runExtra(row, "egress"); runExtra(row, "isp");
           return runQuality(row);
         }
         /* 没连通:只查代理服务器本身在哪 */

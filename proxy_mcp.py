@@ -13,6 +13,7 @@
 工具:
     test_proxy  测试帐密代理在 HTTP/HTTPS/SOCKS5 下能否认证连通,含出口归属地
     lookup_ip   查询 IP 归属地(中英双语)
+    check_native_udp  原生/广播 IP 判定 + SOCKS5 UDP 实测
 """
 
 import json
@@ -30,6 +31,7 @@ import proxy_web  # 复用 run_test / lookup_ip
 import unlock_check  # 解锁测试
 import ip_quality  # IP 质量 / 测速
 import egress_check  # 出口一致性
+import isp_audit  # 原生/广播判定 + SOCKS5 UDP
 
 
 def _sites():
@@ -168,6 +170,22 @@ TOOLS = [
             "required": ["proxy"],
         },
     },
+    {
+        "name": "check_native_udp",
+        "description": (
+            "原生 / 广播 IP 判定 + SOCKS5 UDP 实测:查出口 IP 网段在 RIR(APNIC/ARIN/RIPE/LACNIC/AFRINIC,经 RDAP)的登记国家、"
+            "实际宣告的 BGP ASN(标出云/机房 ASN)和反向解析,登记国家 ≠ 实际定位 → 广播 IP;并真做一次 SOCKS5 UDP ASSOCIATE,"
+            "经代理中继发 DNS 查询验证是否真的转发 UDP。约 5–15 秒。客户问「静态 IP 是不是原生」「SOCKS5 支不支持 UDP」时用。"
+            "传代理(会先测出口 IP,并测 UDP)或只传 IP(只做原生判定)。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proxy": {"type": "string", "description": "要测的代理(格式同 test_proxy)"},
+                "ip": {"type": "string", "description": "只查某个 IP 的原生判定(不测 UDP)"},
+            },
+        },
+    },
 ]
 
 LV_NAME = {"low": "低风险", "medium": "中风险", "high": "高风险", "very_high": "极高风险"}
@@ -263,6 +281,36 @@ def fmt_egress(r, proxy):
         out.append(f"{gname}:" + ";".join(
             f"{x['name']} {'失败(' + x['error'] + ')' if x.get('error') else x['ip'] + (' ' + x['cc'] if x.get('cc') else '') + (' ≠' if x.get('differs') else '')}"
             for x in rs))
+    return "\n".join(out)
+
+
+def fmt_isp(r, label):
+    out = [label]
+    if r.get("error"):
+        out.append("出口:" + r["error"])
+    g = r.get("reg") or {}
+    if g.get("error"):
+        out.append("原生判定:" + g["error"])
+    elif g:
+        mark = {"native": "✓", "suspect": "⚠", "broadcast": "⚠", "hosting": "✗"}.get(g.get("verdict"), "?")
+        out.append(f"出口 IP:{g.get('ip')}(定位:{'、'.join(f'{k} {v}' for k, v in (g.get('geo_ccs') or {}).items()) or '未知'})")
+        out.append(f"结论:{mark} {g.get('text')}")
+        rd, bg = g.get("rdap") or {}, g.get("bgp") or {}
+        if rd.get("error"):
+            out.append("RIR 登记:" + rd["error"])
+        else:
+            out.append(f"RIR 登记:{rd.get('rir', '')} · 国家 {rd.get('cc') or '未知'} · {rd.get('netname', '')} · {rd.get('org', '')}"
+                       + (f" · 网段 {rd['cidr']}" if rd.get("cidr") else ""))
+        if bg.get("error"):
+            out.append("BGP:" + bg["error"])
+        elif bg.get("asn"):
+            out.append(f"BGP 宣告:AS{bg['asn']} {bg.get('holder', '')} · 前缀 {bg.get('prefix', '')}")
+        for n in g.get("notes") or []:
+            out.append("· " + n)
+    u = r.get("udp")
+    if u:
+        mark = {"ok": "✓", "rejected": "✗"}.get(u.get("status"), "?")
+        out.append(f"SOCKS5 UDP:{mark} {u.get('text')}")
     return "\n".join(out)
 
 
@@ -450,6 +498,16 @@ def call_tool(name, args):
         if not proxy:
             return "缺少参数 proxy", True
         return fmt_egress(egress_check.check({"proxy": proxy, "mode": args.get("mode")}), proxy), False
+
+    if name == "check_native_udp":
+        proxy, ip = str(args.get("proxy") or "").strip(), str(args.get("ip") or "").strip()
+        if not proxy and not ip:
+            return "需要 proxy 或 ip", True
+        try:
+            r = isp_audit.audit({"proxy": proxy, "ip": ip if not proxy else "", "udp": bool(proxy)})
+        except ValueError as e:
+            return f"格式不对:{e}", True
+        return fmt_isp(r, f"代理 {mask_line(proxy)}" if proxy else f"IP {ip}"), False
 
     if name == "test_speed":
         proxy = str(args.get("proxy") or "").strip()
