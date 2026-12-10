@@ -1351,6 +1351,13 @@ tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
 .segbar .segt{margin-left:auto;color:var(--ink3);font-size:12px}
 .egbar{margin:0 20px 16px}
 .egbar .egv.ok{color:var(--ok)}.egbar .egv.warn{color:var(--warn)}.egbar .egv.bad{color:var(--bad)}.egbar .egv{font-weight:600;white-space:normal}
+.segbar.isp{gap:6px 12px;align-items:center}.segbar.isp>span{line-height:20px}.segbar.isp .segname{margin-right:6px}
+.isp .pill{display:inline-flex;align-items:center;gap:5px;border-radius:999px;padding:2px 10px;font-weight:600;font-size:12.5px;white-space:nowrap}
+.isp .pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.isp .pill.ok{background:var(--okbg);color:var(--ok)}.isp .pill.warn{background:var(--warnbg);color:var(--warn)}.isp .pill.bad{background:var(--badbg);color:var(--bad)}.isp .pill.grey{background:#F1EFF6;color:var(--ink3)}
+.isp .ss{color:var(--ink3);font-size:12px}
+.isp .ikv{color:var(--ink2);font-size:12.5px;display:inline-flex;align-items:center}.isp .ikv i{font-style:normal;color:var(--ink3);margin-right:5px}
+.isp .sep{width:1px;height:14px;background:#DCD3F3;flex:none;margin:0 4px}
 .egbar .egips{font-family:var(--mono);font-size:12px;color:var(--ink2);white-space:normal}
 .cth{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:22px;margin-bottom:10px}
 .cth b{font-size:12.5px;font-weight:600;color:var(--ink2)}
@@ -1959,20 +1966,32 @@ function ispStrip(row) {
     var f = el("span", "fail-t", e.error); b.appendChild(f);
     var rt = linkBtn("重测", function () { runExtra(row, "isp"); }); rt.classList.add("segt"); b.appendChild(rt); return b;
   }
+  b.classList.add("isp");
   var r = e.reg || {};
   if (r.error) { var f2 = el("span", "fail-t", r.error); b.appendChild(f2); }
   else {
     var cls = { native: "ok", suspect: "warn", broadcast: "warn", hosting: "bad" }[r.verdict] || "grey";
-    var v = el("span", "egv " + cls, r.text || ""); b.appendChild(v);
+    var txt = r.text || "", ci = txt.indexOf(":");
+    var pill = el("span", "pill " + cls, ci > 0 ? txt.slice(0, ci) : txt); pill.title = txt; b.appendChild(pill);
+    if (ci > 0) b.appendChild(el("span", "ss", txt.slice(ci + 1).replace("网段登记国家和实际定位一致", "登记国家 = 实际定位")));
     var rd = r.rdap || {}, bg = r.bgp || {};
-    var det = [rd.rir ? "登记 " + rd.rir + (rd.cc ? " · " + rd.cc : "") : "", rd.org || rd.netname || "",
-               bg.asn ? "宣告 AS" + bg.asn + (bg.holder ? " " + bg.holder : "") : ""].filter(Boolean).join(" · ");
-    var ds = el("span", "egips", det); ds.title = [(rd.cidr ? "网段 " + rd.cidr : ""), (bg.prefix ? "BGP 前缀 " + bg.prefix : "")].concat(r.notes || []).filter(Boolean).join("\n"); b.appendChild(ds);
+    var short = function (h) { return String(h || "").replace(/^[A-Z0-9-]+ - /, "").replace(/,? (Inc|LLC|Ltd|Limited|Corp|Corporation|Co|GmbH|S\.?A|B\.?V)\.?$/i, ""); };
+    var kvs = [];
+    if (rd.rir || rd.cc) kvs.push(["登记", [String(rd.rir || "").replace(/^RIPEstat /, ""), rd.cc].filter(Boolean).join(" · ")]);
+    if (bg.asn) kvs.push(["宣告", "AS" + bg.asn + (bg.holder ? " " + short(bg.holder) : "")]);
+    if (kvs.length) {
+      b.appendChild(el("span", "sep"));
+      var tip = [rd.org || rd.netname ? "单位 " + (rd.org || rd.netname) : "", rd.cidr ? "网段 " + rd.cidr : "", bg.holder ? "宣告方 " + bg.holder : "", bg.prefix ? "BGP 前缀 " + bg.prefix : ""].concat(r.notes || []).filter(Boolean).join("\n");
+      kvs.forEach(function (kv) { var s_ = el("span", "ikv"); s_.appendChild(el("i", null, kv[0])); s_.appendChild(document.createTextNode(kv[1])); s_.title = tip; b.appendChild(s_); });
+    }
   }
   var u = e.udp;
   if (u) {
-    var ucls = u.status === "ok" ? "ok-t" : (u.status === "rejected" ? "fail-t" : "sub");
-    var us = el("span", ucls, "UDP:" + (u.status === "ok" ? "支持" + (u.port || u.rtt_ms ? "(" + [u.port ? u.port + " 端口" : "", u.rtt_ms ? u.rtt_ms + " ms" : ""].filter(Boolean).join(" · ") + ")" : "") : u.status === "rejected" ? "不支持" : "未测成")); us.title = u.text || ""; b.appendChild(us);
+    b.appendChild(el("span", "sep"));
+    var up = el("span", "pill " + (u.status === "ok" ? "ok" : u.status === "rejected" ? "bad" : "grey"),
+                "UDP " + (u.status === "ok" ? "支持" : u.status === "rejected" ? "不支持" : "未测成"));
+    up.title = u.text || ""; b.appendChild(up);
+    if (u.status === "ok") b.appendChild(el("span", "ss", [u.port ? u.port + " 端口" : "", u.rtt_ms ? u.rtt_ms + " ms" : ""].filter(Boolean).join(" · ")));
   }
   var re = linkBtn("重测", function () { runExtra(row, "isp"); }); re.classList.add("segt"); b.appendChild(re);
   return b;
