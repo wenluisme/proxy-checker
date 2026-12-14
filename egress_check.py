@@ -191,6 +191,10 @@ def summarize(rows):
         verdict, text = "fail", "所有探测点都没拿到结果"
     elif len(ips) == 1 and len(ccs) <= 1:
         verdict, text = "ok", f"出口稳定:{len(ok)} 个网站看到的都是同一个 IP {main_ip}"
+    elif len(ips) == 1:
+        verdict = "geo"
+        text = (f"出口 IP 固定({main_ip}),但不同网站把它定位到 {len(ccs)} 个国家({'、'.join(sorted(ccs))})。"
+                "通常是广播 IP,各家定位库意见不一")
     elif len(ccs) <= 1:
         verdict = "rotate"
         text = (f"出口 IP 不固定:{len(ok)} 个网站看到了 {len(ips)} 个不同 IP(国家相同)。"

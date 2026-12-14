@@ -2099,7 +2099,7 @@ function egressStrip(row) {
     return b;
   }
   if (e.error) { var f = el("span", "fail-t", e.error); b.appendChild(f); b.appendChild(linkBtn("重测", function () { runExtra(row, "egress"); })); return b; }
-  var cls = { ok: "ok", rotate: "warn", mixed: "bad" }[e.verdict] || "grey";
+  var cls = { ok: "ok", rotate: "warn", geo: "warn", mixed: "bad" }[e.verdict] || "grey";
   b.appendChild(el("span", "egv " + cls, e.text));
   if (e.ip_count > 1) {
     var ipl = el("span", "egips");

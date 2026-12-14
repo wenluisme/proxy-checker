@@ -269,7 +269,7 @@ def fmt_quality(ip, want_ipqs):
 def fmt_egress(r, proxy):
     if r.get("error"):
         return f"代理 {mask_line(proxy)}:{r['error']}"
-    mark = {"ok": "✓", "rotate": "⚠", "mixed": "✗", "fail": "?"}.get(r["verdict"], "")
+    mark = {"ok": "✓", "rotate": "⚠", "geo": "⚠", "mixed": "✗", "fail": "?"}.get(r["verdict"], "")
     out = [f"代理 {mask_line(proxy)}(协议 {r.get('mode', '').upper()})",
            f"结论:{mark} {r['text']}", f"成功探测 {r['ok']}/{r['total']} 个网站"]
     if r["ip_count"] > 1:
