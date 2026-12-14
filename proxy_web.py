@@ -133,7 +133,25 @@ def _geo_from_ipinfo(d):
 
 
 def _probe_http(px, timeout, ssl_ctx):
-    """HTTP 转发模式:经代理请求一个 http:// 地址。"""
+    """HTTP 转发模式:先请求 ip-api(顺便拿出口归属地);ip-api 打不开时换 example.com 再试,
+    免得只是 ip-api 屏蔽了这个 IP 就误判成 HTTP 不通。"""
+    try:
+        r = _probe_http_ipapi(px, timeout, ssl_ctx)
+    except Exception as e:
+        r = {"ok": False, "ms": 0, "error": core.explain(e), "auth": "407" in str(e)}
+    if r["ok"] or r.get("auth"):
+        return r
+    t0 = time.perf_counter()
+    try:
+        status, reason, body, _ = core.fetch_via_proxy(px, "http://example.com/", timeout, ssl_ctx)
+    except Exception:
+        return r
+    if 200 <= status < 400 and b"Example Domain" in body:
+        return {"ok": True, "ms": (time.perf_counter() - t0) * 1000, "exit": None}
+    return r
+
+
+def _probe_http_ipapi(px, timeout, ssl_ctx):
     t0 = time.perf_counter()
     url = ("http://ip-api.com/json/?lang=zh-CN"
            "&fields=status,message,country,regionName,city,timezone,isp,query")
