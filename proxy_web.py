@@ -1358,7 +1358,8 @@ tr.dt td{background:#FCFBFF;padding:14px 24px 18px}
 .isp .ss{color:var(--ink3);font-size:12px}
 .isp .ikv{color:var(--ink2);font-size:12.5px;display:inline-flex;align-items:center}.isp .ikv i{font-style:normal;color:var(--ink3);margin-right:5px}
 .isp .sep{width:1px;height:14px;background:#DCD3F3;flex:none;margin:0 4px}
-.egbar .egips{font-family:var(--mono);font-size:12px;color:var(--ink2);white-space:normal}
+.egbar .egips{flex:1 1 100%;display:flex;flex-wrap:wrap;gap:4px 16px;white-space:normal;min-width:0}
+.egbar .egip{display:inline-flex;gap:6px;align-items:baseline;font-size:12px;min-width:0;overflow-wrap:anywhere}.egbar .egip b{font-family:var(--mono);font-weight:500;color:var(--ink2)}.egbar .egip i{font-style:normal;color:var(--ink3)}
 .cth{display:flex;justify-content:space-between;align-items:center;gap:8px;min-height:22px;margin-bottom:10px}
 .cth b{font-size:12.5px;font-weight:600;color:var(--ink2)}
 .cth .cmeta{font-size:12px;color:var(--ink3)}
@@ -1914,8 +1915,8 @@ function onemsRows(rows, row, om, t) {
     if (ut.length) crow(rows, "用途", tagsBox(ut)).title = tip;
     if (om.grade && "CDEF".indexOf(om.grade) >= 0) t.classList.add("hot");
   } else if (om && om.error) {
-    var oe = el("span", "ctags"); oe.appendChild(el("span", "fail-t", om.error));
-    if (qIp(row)) oe.appendChild(linkBtn("重查", function () { runQuality(row).then(saveHistory); }));
+    var rot = /^轮换代理/.test(om.error), oe = el("span", "ctags"); oe.appendChild(el("span", rot ? "sub" : "fail-t", om.error));
+    if (qIp(row) && !rot) oe.appendChild(linkBtn("重查", function () { runQuality(row).then(saveHistory); }));
     crow(rows, "综合评分", oe);
   }
 }
@@ -2101,9 +2102,11 @@ function egressStrip(row) {
   var cls = { ok: "ok", rotate: "warn", mixed: "bad" }[e.verdict] || "grey";
   b.appendChild(el("span", "egv " + cls, e.text));
   if (e.ip_count > 1) {
-    var lines = Object.keys(e.ips).sort(function (a, c) { return e.ips[c].length - e.ips[a].length; })
-      .map(function (ip) { return ip + "(" + e.ips[ip].join("、") + ")"; });
-    b.appendChild(el("span", "egips", lines.join(";")));
+    var ipl = el("span", "egips");
+    Object.keys(e.ips).sort(function (a, c) { return e.ips[c].length - e.ips[a].length; }).forEach(function (ip) {
+      var it = el("span", "egip"); it.appendChild(el("b", null, ip)); it.appendChild(el("i", null, e.ips[ip].join(", "))); ipl.appendChild(it);
+    });
+    b.appendChild(ipl);
   }
   var fails = (e.rows || []).filter(function (r) { return r.error; });
   if (fails.length) { var fs = el("span", "sub", fails.length + " 个没测到"); fs.title = fails.map(function (r) { return r.name + ":" + r.error; }).join("\n"); b.appendChild(fs); }

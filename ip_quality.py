@@ -535,8 +535,8 @@ def _onems_via_proxy(proxy, ip, timeout):
     import proxy_test as core
     import unlock_check
     px = core.parse_proxy(proxy)
-    last = None
-    for mode in ("http", "socks5"):
+    last, seen = None, None
+    for mode in ("http", "socks5", "http"):   # 出口变了就再试,轮换代理偶尔会转回原来的 IP
         try:
             r = unlock_check.fetch(px, mode, "https://ipqs.1ms.dog/api/check?format=json", timeout, follow=2,
                                    headers={"Accept": "application/json"})
@@ -549,8 +549,11 @@ def _onems_via_proxy(proxy, ip, timeout):
             last = RuntimeError(f"返回的不是 JSON(HTTP {r.status})")
             continue
         if j.get("ip") and j["ip"] != ip:
-            raise RuntimeError(f"代理这次的出口变成了 {j['ip']},和要查的 {ip} 不一样(轮换代理),点重测再试")
+            seen = j["ip"]
+            continue
         return j
+    if seen:
+        raise RuntimeError(f"轮换代理:每次请求出口 IP 都不一样(这次是 {seen}),查不到 {ip} 的综合评分")
     raise RuntimeError("经代理查询失败:" + _errtext(last))
 
 
