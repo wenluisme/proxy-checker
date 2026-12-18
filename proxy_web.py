@@ -2053,7 +2053,7 @@ function renderInvOpts() {
     var single = regs.length === 1 && !invCity(regs[0].x);
     if (single) { opt("", "R:" + regs[0].key, flag(invCC(c.x)) + invCountryName(c.x), (EN() ? c.n + " ranges" : c.n + " 段") + freeTxt(c.free)); return; }
     opt("", "C:" + c.name, flag(invCC(c.x)) + invCountryName(c.x) + (EN() ? " (all cities)" : "(全部城市)"), (EN() ? c.n + " ranges" : c.n + " 段") + freeTxt(c.free));
-    if (q || regs.length <= 12) (cHit ? regs : cityHit).forEach(function (r) {
+    (q && !cHit ? cityHit : regs).forEach(function (r) {
       opt("sub", "R:" + r.key, invCityName(r.x) || invCountryName(r.x), (EN() ? r.n + " ranges" : r.n + " 段") + freeTxt(r.free));
     });
   });
