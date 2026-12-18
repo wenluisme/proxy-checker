@@ -769,6 +769,64 @@ def _api_target(a):
 
 
 
+# ── 库存选段:自己配置的 IP 段库存(data/inventory.json 或 .csv,也可用 PROXY_TEST_INVENTORY 指定文件) ──
+def _inventory_path():
+    env = os.environ.get("PROXY_TEST_INVENTORY")
+    if env:
+        return env
+    for n in ("inventory.json", "inventory.csv"):
+        f = os.path.join(team.DATA_DIR, n)
+        if os.path.exists(f):
+            return f
+    return os.path.join(team.DATA_DIR, "inventory.json")
+
+
+def _inv_row(rng, region, free=None, cc="", typ="", test_ip=""):
+    m = re.fullmatch(r"\s*(\d{1,3}\.\d{1,3}\.\d{1,3})(?:\.0(?:/24)?)?\s*", str(rng or ""))
+    if not m:
+        return None
+    seg = m.group(1)
+    try:
+        free = None if free is None or str(free).strip() == "" else int(str(free).replace(",", "").strip())
+    except ValueError:
+        free = None
+    return {"ip_segment": seg, "check_ip": (str(test_ip).strip() or seg + ".2"), "region": str(region or "").strip() or "?",
+            "ip_free": free, "ip_country_code": str(cc or "").strip().upper(), "type": str(typ or "").strip()}
+
+
+def inventory_all():
+    """库存选段:读自己配置的库存文件。JSON 是对象列表;CSV 每行:段, 地区, 空闲数[, 国家代码][, 类型][, 测试用代理]。"""
+    f = _inventory_path()
+    if not os.path.exists(f):
+        return {"ok": False, "error": "还没有配置库存。在数据目录放一个 inventory.json 或 inventory.csv"
+                                      "(或用环境变量 PROXY_TEST_INVENTORY 指定文件),格式见 README「库存选段」", "path": f}
+    try:
+        with open(f, encoding="utf-8-sig") as fh:
+            text = fh.read()
+        out = []
+        if f.lower().endswith(".json"):
+            for x in json.loads(text):
+                if isinstance(x, dict):
+                    r = _inv_row(x.get("range") or x.get("segment"), x.get("region"), x.get("free"),
+                                 x.get("country"), x.get("type"), x.get("test_ip") or "")
+                    if r:
+                        out.append(r)
+        else:
+            import csv
+            for row in csv.reader(text.splitlines()):
+                if not row or row[0].strip().startswith("#"):
+                    continue
+                row += [""] * (6 - len(row))
+                r = _inv_row(row[0], row[1], row[2], row[3], row[4], row[5])
+                if r:
+                    out.append(r)
+    except Exception as e:
+        return {"ok": False, "error": f"库存文件读不了:{e}", "path": f}
+    if not out:
+        return {"ok": False, "error": "库存文件里没有有效的 IP 段", "path": f}
+    return {"ok": True, "list": out}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "ProxyTester/4.0"
     protocol_version = "HTTP/1.1"
@@ -1057,6 +1115,8 @@ class Handler(BaseHTTPRequestHandler):
             return egress_check.check(p)
         if path == "/api/isp":
             return isp_audit.audit(p)
+        if path == "/api/inventory":
+            return inventory_all()
         if path == "/api/unlock/prepare":
             return unlock_check.prepare(p)
         if path == "/api/unlock/site":
@@ -1614,6 +1674,52 @@ body{background:#fff;font:14px/1.6 "HK Grotesk",-apple-system,BlinkMacSystemFont
 .ptab td,.ptab th{border-bottom-color:#EFEFF1}
 :focus-visible{outline-color:#6B41DE}
 
+
+/* ── 库存选段 ── */
+.umode{display:inline-flex;background:#F4F4F5;border-radius:10px;padding:3px;margin:-6px 0 22px}
+.umode button{border:0;background:none;font:inherit;font-weight:500;font-size:14px;color:#3F3F46;padding:6px 16px;border-radius:8px;cursor:pointer}
+.umode button.on{background:#fff;color:#000;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px rgba(0,0,0,.04)}
+.umode em{font-style:normal;font-size:10.5px;background:#6B41DE;color:#fff;border-radius:999px;padding:0 6px;margin-left:6px;vertical-align:2px}
+.input.inv-in{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr) auto;align-items:end;row-gap:12px}
+.inv-go .btn{height:44px;padding:0 26px;min-width:120px}
+.inv-hint{grid-column:1/-1;display:flex;gap:18px;align-items:center;font-size:12.5px;color:#78757E}
+.inv-hint .chk{display:inline-flex;align-items:center;gap:6px;color:#3F3F46;cursor:pointer}
+.inv-hint .chk input{accent-color:#000;width:15px;height:15px;margin:0}
+.inv-sel,.combo-btn{width:100%;height:44px;border:1px solid #E4E4E7;border-radius:10px;background:#fff;font:inherit;font-size:14px;color:#000;padding:0 13px}
+.combo{position:relative}
+.combo-btn{display:flex;align-items:center;gap:8px;text-align:left;cursor:pointer}
+.combo-btn .cnt,.combo-opt .cnt{color:#78757E;font-size:12.5px}
+.combo-btn::after{content:"▾";margin-left:auto;color:#78757E;font-size:11px}
+.combo-btn.open{border-color:#6B41DE;box-shadow:0 0 0 3px rgba(107,65,222,.12)}
+.combo-dd{position:absolute;top:50px;left:0;width:min(440px,100%);background:#fff;border-radius:12px;z-index:30;padding:8px;box-shadow:0 0 0 1px rgba(38,38,43,.08),0 18px 40px -12px rgba(38,38,43,.28)}
+.combo-dd input{width:100%;height:36px;border:1px solid #E4E4E7;border-radius:8px;padding:0 11px;font:inherit;margin-bottom:6px;box-sizing:border-box}
+.combo-dd input:focus{outline:none;border-color:#6B41DE}
+.combo-list{max-height:340px;overflow:auto}
+.combo-opt{display:flex;justify-content:space-between;gap:12px;padding:6px 10px;border-radius:7px;font-size:13.5px;cursor:pointer;white-space:nowrap}
+.combo-opt:hover,.combo-opt.on{background:#F5F3FD}
+.combo-opt.sub{padding-left:30px;color:#3F3F46}
+.combo-opt.all{font-weight:600}
+.combo-g{font-size:11.5px;color:#78757E;padding:8px 10px 2px}
+.combo-empty{padding:12px 10px;color:#78757E;font-size:13px}
+.inv-tools{display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap}
+.inv-tools .ctag{height:26px;padding:0 11px;border-radius:999px;font-size:13px}
+.inv-box{border-radius:12px;background:#fff;overflow:hidden;box-shadow:0 1px 1px rgba(38,38,43,.08),0 4px 12px -6px rgba(38,38,43,.12),0 0 0 1px rgba(38,38,43,.06)}
+.inv-prog{height:3px;background:#F0EEF8}.inv-prog i{display:block;height:100%;background:#6B41DE;transition:width .3s}
+.inv-meta{display:flex;flex-wrap:wrap;gap:6px 22px;padding:12px 20px;font-size:13px;color:#3F3F46;border-bottom:1px solid #EFEFF1}
+.inv-meta .k{color:#78757E;margin-right:6px}
+.inv-meta .r{margin-left:auto}
+.inv-tab{width:100%;border-collapse:collapse;font-size:13.5px}
+.inv-tab th{text-align:left;color:#78757E;font-weight:500;font-size:12.5px;padding:10px 16px;border-bottom:1px solid #EFEFF1;white-space:nowrap}
+.inv-tab td{padding:11px 16px;border-bottom:1px solid #F4F4F5;vertical-align:middle}
+.inv-tab tr:last-child td{border-bottom:0}
+.inv-tab td .sub{display:block;font-size:12px;color:#78757E;margin-top:3px;white-space:normal;max-width:320px}
+.inv-tab tr.dim td{color:#A1A1AA}
+.inv-tab tr.grp td{background:#FAFAFB;font-weight:600;font-size:13px;padding:9px 16px;cursor:pointer}
+.inv-tab tr.grp .gs{font-weight:400;color:#78757E;margin-left:10px}
+.inv-tab tr.grp .gt{float:right;color:#5130B0;font-weight:500}
+.inv-tab .acts{display:flex;gap:14px;justify-content:flex-end;white-space:nowrap}
+.inv-tab .warnc{font-size:12px;color:var(--warn)}
+.inv-empty{padding:40px 20px;text-align:center;color:#78757E}
 </style>
 </head>
 <body>
@@ -1634,6 +1740,7 @@ body{background:#fff;font:14px/1.6 "HK Grotesk",-apple-system,BlinkMacSystemFont
 
 <main>
   <div class="hero"><h1 id="h-title">代理检测</h1><p id="h-sub"></p></div>
+  <div class="umode" id="ul-umode" hidden><button type="button" data-m="proxy">检测代理</button><button type="button" data-m="inv">库存选段<em>新</em></button></div>
 
   <div class="input">
     <div class="fld"><label for="proxy-input">代理 / IP(一行一条,静态 IP 可只填 IP)</label>
@@ -1673,6 +1780,22 @@ body{background:#fff;font:14px/1.6 "HK Grotesk",-apple-system,BlinkMacSystemFont
     </div>
     <div class="toolbar"><div class="chips" id="ul-chips"></div><div class="sum" id="ul-sum"></div></div>
     <div class="grid" id="ul-grid"></div>
+  </section>
+
+  <!-- ═══ 库存选段:某地区哪些库存段能打开某个网站 ═══ -->
+  <section id="v-inv" hidden>
+    <div class="input inv-in">
+      <div class="fld"><label>地区(库存)</label>
+        <div class="combo" id="inv-combo"><button class="combo-btn" id="inv-region-btn" type="button"></button>
+          <div class="combo-dd" id="inv-dd" hidden><input id="inv-q" placeholder="搜索国家或城市" autocomplete="off"><div class="combo-list" id="inv-opts"></div></div></div></div>
+      <div class="fld"><label for="inv-site">网站</label><select id="inv-site" class="inv-sel"></select></div>
+      <div class="inv-go"><button class="btn pri" id="inv-run" type="button">开始查询</button></div>
+      <div class="inv-hint"><label class="chk"><input type="checkbox" id="inv-free" checked> 只测还有空闲 IP 的段</label><span id="inv-est"></span></div>
+    </div>
+    <div class="panel plain" id="inv-panel" hidden>
+      <div class="ph"><h2>查询结果</h2><span class="meta" id="inv-sum"></span></div>
+      <div id="inv-body"></div>
+    </div>
   </section>
 </main>
 
@@ -1793,11 +1916,297 @@ function showTab(t) {
   if (!$("btn-test").disabled) $("btn-test").textContent = TITLES[t][2];
   $("btn-myip").hidden = t !== "conn";
   if (t !== "unlock") closeDrawer();
-  if (t === "unlock") { loadUnlockSites().then(function () { syncProxyOptions(); renderUnlock(); }); }
+  if (t === "unlock") { loadUnlockSites().then(function () { syncProxyOptions(); renderUnlock(); if (INV.mode === "inv") invOpen(); }); }
+  applyUMode();
 }
 document.querySelectorAll(".tab").forEach(function (b) {
   b.addEventListener("click", function () { showTab(b.dataset.t); });
 });
+
+/* ══════════ 库存选段:某地区(或全部)哪些库存段能打开某个网站 ══════════ */
+var INV = { mode: (function () { try { return localStorage.getItem("pt_umode") || "proxy"; } catch (e) { return "proxy"; } })(),
+  segs: null, err: "", loading: false, region: "*", siteId: "", run: null, cache: {}, onlyOk: false };
+var INV_PARALLEL = 8, INV_CACHE_MS = 30 * 60 * 1000;
+function EN() { return false; }
+function invTr(s) { return s; }
+function COUNTRY_NAME_EN(cc) { return COUNTRY_NAME[cc] || cc; }
+function regionCC(region) {
+  var name = String(region || "").split("-")[0];
+  for (var k in COUNTRY_NAME) if (COUNTRY_NAME[k] === name) return k;
+  return "";
+}
+function invRankOf(res) { return res.status === "ok" ? "ok" : res.status === "warn" ? "warn" : res.status === "no" ? "no" : "fail"; }
+function applyUMode() {
+  var inv = TAB === "unlock" && INV.mode === "inv";
+  $("ul-umode").hidden = TAB !== "unlock";
+  [].forEach.call($("ul-umode").children, function (b) { b.classList.toggle("on", b.dataset.m === (INV.mode === "inv" ? "inv" : "proxy")); });
+  document.querySelector("main > .input:not(.inv-in)").hidden = inv;
+  $("v-unlock").hidden = TAB !== "unlock" || inv;
+  $("v-inv").hidden = !inv;
+  if (inv) closeDrawer();
+}
+[].forEach.call($("ul-umode").children, function (b) {
+  b.addEventListener("click", function () {
+    INV.mode = b.dataset.m; try { localStorage.setItem("pt_umode", INV.mode); } catch (e) {}
+    applyUMode(); if (INV.mode === "inv") invOpen();
+  });
+});
+function invCountry(x) { return String(x.region || "").split("-")[0] || "?"; }
+function invCity(x) { var r = String(x.region || ""), i = r.indexOf("-"); return i > -1 ? r.slice(i + 1) : ""; }
+function invCC(x) { return regionCC(x.region) || x.ip_country_code || ""; }
+function invCountryName(x) { return invCountry(x); }
+function invCityName(x) { var c = invCity(x); return c ? (EN() ? invTr(c) : c) : ""; }
+function invPlace(x) { var c = invCityName(x); return invCountryName(x) + (c ? " · " + c : ""); }
+function invUsable() {
+  var free = $("inv-free").checked;
+  return (INV.segs || []).filter(function (x) { return !free || (x.ip_free === null || x.ip_free === undefined || x.ip_free > 0); });
+}
+function invMatch(x, key) {
+  if (key === "*") return true;
+  if (key.indexOf("C:") === 0) return invCountry(x) === key.slice(2);
+  return x.region === key.slice(2);
+}
+function invRegionLabel(key) {
+  if (key === "*") return EN() ? "All regions" : "全部地区";
+  var x = (INV.segs || []).filter(function (s) { return invMatch(s, key); })[0];
+  if (!x) return key.slice(2);
+  if (key.indexOf("C:") === 0) return flag(invCC(x)) + invCountryName(x) + (EN() ? " (all cities)" : "(全部城市)");
+  return flag(invCC(x)) + invPlace(x);
+}
+function invOpen() {
+  if (!UL.sites) return;
+  fillInvSites();
+  if (INV.segs || INV.loading) { renderInvForm(); return; }
+  INV.loading = true; INV.err = ""; renderInvForm();
+  api("/api/inventory", {}).then(function (d) {
+    INV.loading = false;
+    if (!d.ok) { INV.err = d.error || "查不到库存"; } else INV.segs = d.list || [];
+    renderInvForm();
+  }, function (e) { INV.loading = false; INV.err = (e && e.message) || String(e); renderInvForm(); });
+}
+function fillInvSites() {
+  var sel = $("inv-site"); if (sel.options.length && sel.dataset.n === String(UL.sites.length)) return;
+  sel.innerHTML = ""; sel.dataset.n = String(UL.sites.length);
+  var groups = {};
+  UL.sites.forEach(function (s) { (groups[s.group || "其他"] = groups[s.group || "其他"] || []).push(s); });
+  Object.keys(groups).forEach(function (g) {
+    var og = document.createElement("optgroup"); og.label = invTr(g);
+    groups[g].forEach(function (s) { var o = document.createElement("option"); o.value = s.id; o.textContent = s.name + ((s.domains || [])[0] ? "  ·  " + s.domains[0] : ""); og.appendChild(o); });
+    sel.appendChild(og);
+  });
+  var want = INV.siteId || (function () { try { return localStorage.getItem("pt_inv_site"); } catch (e) { return ""; } })();
+  if (want && UL.sites.some(function (s) { return s.id === want; })) sel.value = want;
+  INV.siteId = sel.value;
+}
+$("inv-site").addEventListener("change", function () { INV.siteId = this.value; try { localStorage.setItem("pt_inv_site", INV.siteId); } catch (e) {} renderInvForm(); });
+$("inv-free").addEventListener("change", function () { renderInvForm(); });
+function renderInvForm() {
+  var btn = $("inv-region-btn"); btn.innerHTML = "";
+  if (INV.loading) { btn.appendChild(el("span", "cnt busy-dot", EN() ? "Loading inventory…" : "正在读库存…")); }
+  else if (INV.err) { btn.appendChild(el("span", "fail-t", INV.err)); }
+  else {
+    var us = invUsable(), n = us.filter(function (x) { return invMatch(x, INV.region); }).length;
+    btn.appendChild(el("span", null, invRegionLabel(INV.region)));
+    if (INV.region === "*") {
+      var cs = {}; us.forEach(function (x) { cs[invCountry(x)] = 1; });
+      btn.appendChild(el("span", "cnt", EN() ? Object.keys(cs).length + " countries · " + n + " ranges" : Object.keys(cs).length + " 国 · " + n + " 段"));
+    } else btn.appendChild(el("span", "cnt", EN() ? n + " ranges" : n + " 个段"));
+    var secs = Math.max(5, Math.round(Math.ceil(n / INV_PARALLEL) * 3.5));
+    var t = secs < 60 ? secs + (EN() ? " s" : " 秒") : Math.round(secs / 30) / 2 + (EN() ? " min" : " 分钟");
+    $("inv-est").textContent = EN() ? "Each range is tested once with its sample IP (.2) · " + n + " ranges, about " + t + " · ranges tested in the last 30 min reuse their result"
+      : "每段用代表 IP(.2)测一次 · " + n + " 个段约 " + t + " · 30 分钟内测过的段直接用上次结果";
+  }
+  var r = INV.run, busy = r && !r.done;
+  var rb = $("inv-run"); rb.textContent = busy ? (EN() ? "Stop" : "停止") : (EN() ? "Start" : "开始查询");
+  rb.className = "btn " + (busy ? "sec" : "pri"); rb.disabled = !INV.segs || !INV.siteId;
+}
+/* 地区下拉:全部 / 国家(全部城市)/ 城市,可搜索 */
+function invRegionTree() {
+  var us = invUsable(), byC = {}, order = [];
+  us.forEach(function (x) {
+    var c = invCountry(x);
+    if (!byC[c]) { byC[c] = { name: c, x: x, n: 0, free: 0, regions: {} }; order.push(c); }
+    var o = byC[c]; o.n++; o.free += x.ip_free || 0;
+    var rg = o.regions[x.region] = o.regions[x.region] || { key: x.region, x: x, n: 0, free: 0 }; rg.n++; rg.free += x.ip_free || 0;
+  });
+  order.sort(function (a, b) { return byC[b].n - byC[a].n; });
+  return { total: us.length, countries: order.map(function (c) { return byC[c]; }) };
+}
+function renderInvOpts() {
+  var q = $("inv-q").value.trim().toLowerCase(), box = $("inv-opts"), tree = invRegionTree();
+  box.innerHTML = "";
+  function opt(cls, key, label, cnt) {
+    var o = el("div", "combo-opt " + cls + (INV.region === key ? " on" : "")); o.appendChild(el("span", null, label)); o.appendChild(el("span", "cnt", cnt));
+    o.addEventListener("click", function () { INV.region = key; closeInvDD(); renderInvForm(); }); box.appendChild(o);
+  }
+  var nC = tree.countries.length;
+  opt("all", "*", EN() ? "All regions" : "全部地区", EN() ? nC + " countries · " + tree.total + " ranges" : nC + " 国 · " + tree.total + " 段");
+  var hit = 0;
+  function freeTxt(f) { return EN() ? " · " + f.toLocaleString() + " free" : " · 空闲 " + f.toLocaleString(); }
+  tree.countries.forEach(function (c) {
+    var hay = [c.name, invCountryName(c.x), invCC(c.x)].join(" ").toLowerCase();
+    var regs = Object.keys(c.regions).map(function (k) { return c.regions[k]; }).sort(function (a, b) { return b.n - a.n; });
+    var cityHit = regs.filter(function (r) { var cn = invCity(r.x); return cn && (cn.toLowerCase().indexOf(q) > -1 || invCityName(r.x).toLowerCase().indexOf(q) > -1); });
+    var cHit = !q || hay.indexOf(q) > -1;
+    if (!cHit && !cityHit.length) return;
+    hit++;
+    var single = regs.length === 1 && !invCity(regs[0].x);
+    if (single) { opt("", "R:" + regs[0].key, flag(invCC(c.x)) + invCountryName(c.x), (EN() ? c.n + " ranges" : c.n + " 段") + freeTxt(c.free)); return; }
+    opt("", "C:" + c.name, flag(invCC(c.x)) + invCountryName(c.x) + (EN() ? " (all cities)" : "(全部城市)"), (EN() ? c.n + " ranges" : c.n + " 段") + freeTxt(c.free));
+    if (q || regs.length <= 12) (cHit ? regs : cityHit).forEach(function (r) {
+      opt("sub", "R:" + r.key, invCityName(r.x) || invCountryName(r.x), (EN() ? r.n + " ranges" : r.n + " 段") + freeTxt(r.free));
+    });
+  });
+  if (!hit) box.appendChild(el("div", "combo-empty", EN() ? "No matching region" : "没有匹配的地区"));
+}
+function closeInvDD() { $("inv-dd").hidden = true; $("inv-region-btn").classList.remove("open"); }
+$("inv-region-btn").addEventListener("click", function () {
+  if (!INV.segs) { if (INV.err) { INV.segs = null; INV.err = ""; invOpen(); } return; }
+  var dd = $("inv-dd"); if (!dd.hidden) { closeInvDD(); return; }
+  dd.hidden = false; this.classList.add("open"); $("inv-q").value = ""; renderInvOpts(); $("inv-q").focus();
+});
+$("inv-q").addEventListener("input", renderInvOpts);
+$("inv-q").addEventListener("keydown", function (e) {
+  if (e.key === "Escape") closeInvDD();
+  if (e.key === "Enter") { var f = $("inv-opts").querySelector(".combo-opt:not(.all)") || $("inv-opts").querySelector(".combo-opt"); if (f) f.click(); }
+});
+document.addEventListener("click", function (e) { if (!$("inv-dd").hidden && !$("inv-combo").contains(e.target)) closeInvDD(); });
+
+/* 开始 / 停止 */
+$("inv-run").addEventListener("click", function () {
+  var r = INV.run;
+  if (r && !r.done) { r.stopped = true; renderInv(); renderInvForm(); return; }
+  var s = UL.sites.filter(function (x) { return x.id === INV.siteId; })[0]; if (!s) return;
+  var segs = invUsable().filter(function (x) { return invMatch(x, INV.region); });
+  segs.sort(function (a, b) { return (invCountry(a) < invCountry(b) ? -1 : invCountry(a) > invCountry(b) ? 1 : 0) || (b.ip_free || 0) - (a.ip_free || 0); });
+  var t = new Date(), p2 = function (n) { return (n < 10 ? "0" : "") + n; };
+  r = INV.run = { site: s, region: INV.region, rows: segs.map(function (x) { return { seg: x, res: null, exit: null, ms: null }; }),
+    done: false, stopped: false, open: {}, at: p2(t.getMonth() + 1) + "-" + p2(t.getDate()) + " " + p2(t.getHours()) + ":" + p2(t.getMinutes()) };
+  var cs = {}; r.rows.forEach(function (x) { cs[invCountry(x.seg)] = 1; });
+  r.grouped = Object.keys(cs).length > 1;
+  if (!r.grouped || r.rows.length <= 40) Object.keys(cs).forEach(function (c) { r.open[c] = true; });
+  else r.open[invCountry(r.rows[0].seg)] = true;
+  INV.onlyOk = false;
+  $("inv-panel").hidden = false; renderInv(); renderInvForm();
+  pool(r.rows, INV_PARALLEL, function (row) { return r.stopped ? Promise.resolve() : invTest(r, row); })
+    .then(function () { r.done = true; if (INV.run === r) { renderInv(); renderInvForm(); } });
+});
+var invTimer = null;
+function invRender() { if (invTimer) return; invTimer = setTimeout(function () { invTimer = null; renderInv(); }, 250); }
+function invTest(r, row, force) {
+  var s = r.site, ip = row.seg.check_ip, ck = row.seg.ip_segment + "|" + s.id, hit = INV.cache[ck];
+  if (!force && hit && Date.now() - hit.t < INV_CACHE_MS) { row.res = hit.res; row.exit = hit.exit; row.ms = hit.ms; row.cached = true; invRender(); return Promise.resolve(); }
+  row.res = null; row.exit = null; row.ms = null; row.cached = false; row.running = true; invRender();
+  var t0 = Date.now();
+  var prep = api("/api/unlock/prepare", { proxy: ip, mode: "auto" }).then(function (d) { row.exit = d.ok ? (d.exit || {}) : { err: d.error || "连不上" }; invRender(); }, function () { row.exit = { err: "连不上" }; });
+  var run = api("/api/unlock/site", { proxy: ip, modes: ["http", "socks5"], site: s.id, timeout: +$("opt-timeout").value || 10 })
+    .catch(function (e) { return { status: "fail", label: "没拿到结果", detail: (e && e.message) || "" }; })
+    .then(function (res) {
+      row.ms = Date.now() - t0; row.res = res; invRender();
+    });
+  return Promise.all([prep, run]).then(function () {
+    row.running = false; invRender();
+    if (row.res && row.res.status !== "fail") INV.cache[ck] = { res: row.res, exit: row.exit, ms: row.ms, t: Date.now() };
+  });
+}
+function invRank(row) { return row.res ? invRankOf(row.res) : (row.running ? "run" : "pend"); }
+var INV_ORDER = { ok: 0, okff: 1, warn: 2, no: 3, fail: 4, run: 5, pend: 6 };
+function invResTag(row) {
+  var rk = invRank(row), r = row.res, box = el("div");
+  var m = { ok: ["ok", "能打开"], okff: ["ok", "浏览器能打开"], warn: ["warn", "要验证"], no: ["bad", "打不开"], fail: ["grey", "没测成"],
+    run: ["pend busy-dot", "测试中"], pend: ["grey", "排队中"] }[rk];
+  box.appendChild(ctag(m[0] + " st", m[1]));
+  if (r && (rk === "warn" || rk === "no" || rk === "fail")) { var d = r.detail || r.label || ""; if (d) { var sp = el("span", "sub", d.length > 60 ? d.slice(0, 60) + "…" : d); sp.title = d; box.appendChild(sp); } }
+  return box;
+}
+function invCounts(rows) {
+  var c = { ok: 0, warn: 0, no: 0, left: 0 };
+  rows.forEach(function (x) { var k = invRank(x); if (k === "ok" || k === "okff") c.ok++; else if (k === "warn") c.warn++; else if (k === "no" || k === "fail") c.no++; else c.left++; });
+  return c;
+}
+function invSegText(x) { return x.ip_segment + ".0/24"; }
+function renderInv() {
+  var r = INV.run, body = $("inv-body"), sum = $("inv-sum"); if (!r) return;
+  body.innerHTML = ""; sum.innerHTML = "";
+  var c = invCounts(r.rows), tools = el("span", "inv-tools");
+  tools.appendChild(ctag("ok", (EN() ? "Works " : "能打开 ") + c.ok));
+  if (c.warn) tools.appendChild(ctag("warn", (EN() ? "Needs check " : "要验证 ") + c.warn));
+  tools.appendChild(ctag("bad", (EN() ? "Blocked " : "打不开 ") + c.no));
+  if (c.left) tools.appendChild(ctag("grey", (EN() ? "Left " : "待测 ") + c.left));
+  var only = linkBtn(INV.onlyOk ? (EN() ? "Show all" : "显示全部") : (EN() ? "Only working" : "只看能打开的"), function () { INV.onlyOk = !INV.onlyOk; renderInv(); });
+  tools.appendChild(only);
+  var okRows = r.rows.filter(function (x) { var k = invRank(x); return k === "ok" || k === "okff"; });
+  if (okRows.length) {
+    var cl = EN() ? "Copy working ranges" : "复制能打开的段", cp = linkBtn(cl, function () { copyText(okRows.map(function (x) { return invSegText(x.seg); }).join("\n"), cp, cl); });
+    tools.appendChild(cp);
+  }
+  sum.appendChild(tools);
+  var box = el("div", "inv-box"), done = r.rows.length - c.left;
+  var pg = el("div", "inv-prog"), pi = el("i"); pi.style.width = (r.rows.length ? Math.round(done / r.rows.length * 100) : 0) + "%"; pg.appendChild(pi); box.appendChild(pg);
+  var meta = el("div", "inv-meta");
+  function mi(k, v, cls) { var x = el("span", cls); x.appendChild(el("span", "k", k)); x.appendChild(el("span", null, v)); meta.appendChild(x); }
+  if (!r.done && !r.stopped) {
+    var left = Math.max(5, Math.round(Math.ceil(c.left / INV_PARALLEL) * 3.5));
+    meta.appendChild(el("span", "busy-dot", EN() ? "Testing " + done + " / " + r.rows.length + " ranges · about " + (left < 60 ? left + " s" : Math.round(left / 30) / 2 + " min") + " left"
+      : "正在测 " + done + " / " + r.rows.length + " 个段 · 还要约 " + (left < 60 ? left + " 秒" : Math.round(left / 30) / 2 + " 分钟")));
+  } else {
+    mi(EN() ? "Site" : "网站", r.site.name); mi(EN() ? "Region" : "地区", invRegionLabel(r.region));
+    mi(EN() ? "Tested" : "已测", done + " / " + r.rows.length + (EN() ? " ranges" : " 个段") + (r.stopped && c.left ? (EN() ? " (stopped)" : "(已停止)") : ""));
+    var fr = okRows.reduce(function (a, x) { return a + (x.seg.ip_free || 0); }, 0);
+    mi(EN() ? "Free IPs in working ranges" : "能打开的段空闲 IP", fr.toLocaleString());
+  }
+  mi(EN() ? "Tested at" : "测于", r.at, "r");
+  box.appendChild(meta);
+  if (!r.rows.length) { box.appendChild(el("div", "inv-empty", EN() ? "No inventory ranges in this region" : "这个地区没有可测的库存段")); body.appendChild(box); return; }
+  var tb = el("table", "inv-tab"), hd = el("tr");
+  [EN() ? "IP range" : "IP 段", EN() ? "Region" : "地区", EN() ? "Type" : "类型", EN() ? "Free" : "空闲", EN() ? "Result" : "结果", EN() ? "Exit seen" : "实测出口", EN() ? "Time" : "耗时", ""]
+    .forEach(function (h) { hd.appendChild(el("th", null, h)); });
+  tb.appendChild(hd);
+  var groups = {}, order = [];
+  r.rows.forEach(function (x) { var g = invCountry(x.seg); if (!groups[g]) { groups[g] = []; order.push(g); } groups[g].push(x); });
+  order.sort(function (a, b) { var ca = invCounts(groups[a]), cb = invCounts(groups[b]); return cb.ok - ca.ok || groups[b].length - groups[a].length; });
+  order.forEach(function (g) {
+    var rows = groups[g];
+    if (r.grouped) {
+      var gc = invCounts(rows), gr = el("tr", "grp"), td = el("td"); td.colSpan = 8;
+      td.appendChild(document.createTextNode(flag(invCC(rows[0].seg)) + invCountryName(rows[0].seg)));
+      var parts = [(EN() ? rows.length + " ranges" : rows.length + " 段")];
+      if (gc.ok) parts.push((EN() ? "works " : "能打开 ") + gc.ok); if (gc.warn) parts.push((EN() ? "needs check " : "要验证 ") + gc.warn);
+      if (gc.no) parts.push((EN() ? "blocked " : "打不开 ") + gc.no); if (gc.left) parts.push((EN() ? "left " : "待测 ") + gc.left);
+      td.appendChild(el("span", "gs", parts.join(" · ")));
+      td.appendChild(el("span", "gt", r.open[g] ? (EN() ? "Collapse" : "收起") : (EN() ? "Expand" : "展开")));
+      gr.addEventListener("click", function () { r.open[g] = !r.open[g]; renderInv(); });
+      gr.appendChild(td); tb.appendChild(gr);
+      if (!r.open[g]) return;
+    }
+    rows.slice().sort(function (a, b) { return INV_ORDER[invRank(a)] - INV_ORDER[invRank(b)] || (b.seg.ip_free || 0) - (a.seg.ip_free || 0); }).forEach(function (row) {
+      var x = row.seg, rk = invRank(row);
+      if (INV.onlyOk && rk !== "ok" && rk !== "okff") return;
+      var tr = el("tr", rk === "pend" ? "dim" : "");
+      var c1 = el("td"); c1.appendChild(el("span", "mono", invSegText(x))); c1.appendChild(el("span", "sub mono", maskLine(x.check_ip))); tr.appendChild(c1);
+      tr.appendChild(el("td", null, invCityName(x) || invCountryName(x)));
+      tr.appendChild(el("td", null, x.type || "—"));
+      tr.appendChild(el("td", null, x.ip_free === null || x.ip_free === undefined ? "—" : String(x.ip_free)));
+      var c5 = el("td"); c5.appendChild(invResTag(row)); tr.appendChild(c5);
+      var c6 = el("td");
+      if (!row.exit) c6.appendChild(el("span", "sub", rk === "pend" ? "—" : "…"));
+      else if (row.exit.err) c6.appendChild(el("span", "sub", "—"));
+      else {
+        var cc = row.exit.country || "";
+        c6.appendChild(el("span", null, flag(cc) + (EN() ? (COUNTRY_NAME_EN(cc) || cc) : (COUNTRY_NAME[cc] || cc))));
+        var reg = invCC(x); if (cc && reg && cc !== reg) { var w = el("div", "warnc", EN() ? "⚠ Differs from inventory" : "⚠ 与库存地区不符"); w.title = x.region; c6.appendChild(w); }
+      }
+      tr.appendChild(c6);
+      var c7 = el("td", "sub"); c7.textContent = row.ms !== null ? fmtMs(row.ms) + (row.cached ? (EN() ? " · cached" : " · 缓存") : "") : ""; tr.appendChild(c7);
+      var c8 = el("td"), acts = el("div", "acts");
+      if (rk === "ok" || rk === "okff") { var cl = EN() ? "Copy" : "复制", cb = linkBtn(cl, function () { copyText(invSegText(x), cb, cl); }); acts.appendChild(cb); }
+      if (row.res && !row.running) acts.appendChild(linkBtn(EN() ? "Retest" : "重测", function () { invTest(r, row, true); }));
+      c8.appendChild(acts); tr.appendChild(c8);
+      tb.appendChild(tr);
+    });
+  });
+  box.appendChild(tb); body.appendChild(box);
+}
 
 /* ══════════ 代理检测 ══════════ */
 var CONN = [];   /* 每行:{input, data(连通性结果), geo(归属地), open} */
